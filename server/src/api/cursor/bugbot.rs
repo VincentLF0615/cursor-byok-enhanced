@@ -955,9 +955,9 @@ struct ReviewJob {
     bugbot: BugbotRegistry,
 }
 
-/// Last review summary for the bridge console. Written atomically after every
-/// review so the UI can show what the engine actually sent instead of guessing
-/// from logs.
+/// Last review summary, written atomically after every review. The console
+/// does not render it, but the file is the first place to look when a review
+/// looks too thin or too expensive.
 #[derive(serde::Serialize)]
 struct ReviewStatsReport {
     updated_at: String,
