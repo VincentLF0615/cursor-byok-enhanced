@@ -3,6 +3,7 @@
 pub mod account;
 pub mod analytics;
 pub mod blob_sync;
+pub mod bugbot;
 pub mod commit_message;
 pub mod compatibility;
 pub mod context_sync;

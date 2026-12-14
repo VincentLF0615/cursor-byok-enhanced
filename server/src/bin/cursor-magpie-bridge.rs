@@ -24,6 +24,10 @@ struct Connection {
     key: String,
     model: String,
     models: Vec<BridgeModel>,
+    // Agent Review mode selected in the bridge console. Absent means official:
+    // the plugin never changes review behaviour until the user opts in.
+    #[serde(default)]
+    agent_review: Option<cursor_server::cursor::services::bugbot::AgentReviewConfig>,
 }
 #[derive(Deserialize)]
 struct BridgeModel {
@@ -145,6 +149,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let path = PathBuf::from(argument.unwrap());
     let mut contents = tokio::fs::read(&path).await?;
+    let agent_review = serde_json::from_slice::<Connection>(&contents)
+        .ok()
+        .and_then(|connection| connection.agent_review)
+        .unwrap_or_default();
     let inputs = catalogue(&contents)?;
     let root = config::managed_data_dir()?;
     // Lite mode keeps SQLite in process memory. Request forwarding, runs and
@@ -205,6 +213,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!(merge_official_models, "model catalogue mode");
     let harness = CursorHarness::new(store.clone())?;
+    harness.set_agent_review(agent_review);
     harness.set_backend_addr(address);
     let proxy = harness.start_proxy_only().await?;
     let shutdown = CancellationToken::new();

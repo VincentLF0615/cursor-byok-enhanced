@@ -12,7 +12,12 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use parking_lot::RwLock;
 
 use crate::{
-    api::cursor::proxy::UPSTREAM_URL_HEADER, cursor::services::tab::is_tab_path, store::TabMode,
+    api::cursor::proxy::UPSTREAM_URL_HEADER,
+    cursor::services::{
+        bugbot::{is_bugbot_path, AgentReviewConfig},
+        tab::is_tab_path,
+    },
+    store::TabMode,
     Error, Result,
 };
 
@@ -47,6 +52,7 @@ impl ProxyRuntime {
         ca: LoadedCa,
         requested_port: u16,
         tab_mode: Arc<RwLock<TabMode>>,
+        agent_review: Arc<RwLock<AgentReviewConfig>>,
     ) -> Result<(String, u16)> {
         if let Some(url) = self.url() {
             return Ok((url, self.port.unwrap_or_default()));
@@ -59,7 +65,11 @@ impl ProxyRuntime {
             .with_listener(listener)
             .with_ca(authority)
             .with_rustls_connector(aws_lc_rs::default_provider())
-            .with_http_handler(CursorRelay { backend, tab_mode })
+            .with_http_handler(CursorRelay {
+                backend,
+                tab_mode,
+                agent_review,
+            })
             .with_graceful_shutdown(async move {
                 let _ = done.await;
             })
@@ -104,6 +114,7 @@ async fn bind_proxy_listener(requested_port: u16) -> Result<TcpListener> {
 struct CursorRelay {
     backend: SocketAddr,
     tab_mode: Arc<RwLock<TabMode>>,
+    agent_review: Arc<RwLock<AgentReviewConfig>>,
 }
 
 impl HttpHandler for CursorRelay {
@@ -113,7 +124,11 @@ impl HttpHandler for CursorRelay {
         mut request: Request<Body>,
     ) -> RequestOrResponse {
         let original = request.uri().clone();
-        let locally_routed = should_route_locally(original.path(), *self.tab_mode.read());
+        let locally_routed = should_route_locally(
+            original.path(),
+            *self.tab_mode.read(),
+            self.agent_review.read().local(),
+        );
         if is_cursor_host(original.host().unwrap_or_default()) && locally_routed {
             if let Ok(value) = original.to_string().parse() {
                 request.headers_mut().insert(UPSTREAM_URL_HEADER, value);
@@ -191,8 +206,10 @@ fn is_local_path(path: &str) -> bool {
     )
 }
 
-fn should_route_locally(path: &str, tab_mode: TabMode) -> bool {
-    is_local_path(path) || (is_tab_path(path) && tab_mode != TabMode::Direct)
+fn should_route_locally(path: &str, tab_mode: TabMode, bugbot_local: bool) -> bool {
+    is_local_path(path)
+        || (is_tab_path(path) && tab_mode != TabMode::Direct)
+        || (bugbot_local && is_bugbot_path(path))
 }
 
 #[cfg(test)]

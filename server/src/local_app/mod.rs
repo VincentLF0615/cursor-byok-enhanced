@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
+    cursor::services::bugbot::AgentReviewConfig,
     store::{Store, TabMode, TabSettings},
     Error, Result,
 };
@@ -86,6 +87,7 @@ struct Inner {
     ca_initialization: Mutex<()>,
     backend_addr: RwLock<Option<SocketAddr>>,
     tab_mode: Arc<RwLock<TabMode>>,
+    agent_review: Arc<RwLock<AgentReviewConfig>>,
     proxy: Mutex<ProxyRuntime>,
 }
 
@@ -98,9 +100,21 @@ impl CursorHarness {
                 ca_initialization: Mutex::new(()),
                 backend_addr: RwLock::new(None),
                 tab_mode: Arc::new(RwLock::new(TabMode::default())),
+                agent_review: Arc::new(RwLock::new(AgentReviewConfig::default())),
                 proxy: Mutex::new(ProxyRuntime::default()),
             }),
         })
+    }
+
+    /// Selects whether Agent Review is served by the Cursor upstream or by a
+    /// local Magpie model. Must be called before the proxy starts; the caller
+    /// restarts the engine when the console changes the mode.
+    pub fn set_agent_review(&self, config: AgentReviewConfig) {
+        *self.inner.agent_review.write() = config;
+    }
+
+    pub fn agent_review(&self) -> AgentReviewConfig {
+        self.inner.agent_review.read().clone()
     }
 
     pub fn set_backend_addr(&self, addr: SocketAddr) {
@@ -133,6 +147,7 @@ impl CursorHarness {
                 self.inner.ca.load()?,
                 requested_port,
                 self.inner.tab_mode.clone(),
+                self.inner.agent_review.clone(),
             )
             .await?;
         if let Err(error) = self.inner.store.set_proxy_port(actual_port).await {
@@ -255,6 +270,7 @@ impl CursorHarness {
                 ca,
                 requested_port,
                 self.inner.tab_mode.clone(),
+                self.inner.agent_review.clone(),
             )
             .await?;
         if let Err(error) = self.inner.store.set_proxy_port(actual_port).await {
