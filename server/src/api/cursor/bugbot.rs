@@ -123,6 +123,9 @@ const SOURCE_EXTENSIONS: &[&str] = &[
 /// read/grep/ls. The client only sends heartbeats for exec requests, so every
 /// review would otherwise spend one timeout round rediscovering that.
 const TOOL_UNAVAILABLE_TTL: Duration = Duration::from_secs(3_600);
+/// Longest custom review prompt the engine accepts. The console enforces a
+/// smaller limit; this is the backstop for a hand-edited config file.
+const MAX_INSTRUCTIONS_CHARS: usize = 32_000;
 /// Lines kept around a diff hunk when a context file is sliced, and the line
 /// window used for files attached without any diff hunk. A bounded window is
 /// kept even when the diff fits: the diff only carries a few hunk lines, so
@@ -350,6 +353,7 @@ async fn run_review(job: ReviewJob) {
     }));
     let started = Instant::now();
     let rendered = render_input(&start, budget.input_tokens);
+    let instructions = review_instructions(&config);
     tracing::info!(
         request_id = %request_id,
         estimated_tokens = rendered.stats.estimated_tokens,
@@ -385,6 +389,7 @@ async fn run_review(job: ReviewJob) {
             &request_id,
             round,
             budget.output_tokens,
+            &instructions,
             history.clone(),
         )
         .await
@@ -786,11 +791,12 @@ async fn call_model_once(
     request_id: &str,
     round: usize,
     output_tokens: u64,
+    instructions: &str,
     history: Vec<ProjectedMessage>,
 ) -> Result<ActionOutput> {
     let request = ModelRequest {
         prompt: PromptSpec {
-            instructions: REVIEW_INSTRUCTIONS.to_owned(),
+            instructions: instructions.to_owned(),
             tools: Vec::new(),
         },
         model: {
@@ -827,6 +833,29 @@ async fn call_model_once(
         }
     }
     parse_action(&text)
+}
+
+/// The console may ship a custom prompt; an empty value keeps the built-in
+/// one. The result is capped so a hand-edited config cannot flood the model.
+fn review_instructions(config: &AgentReviewConfig) -> String {
+    let text = if config.instructions.trim().is_empty() {
+        REVIEW_INSTRUCTIONS
+    } else {
+        config.instructions.trim()
+    };
+    limit_instructions(text)
+}
+
+/// Caps a custom review prompt without splitting a UTF-8 character.
+fn limit_instructions(text: &str) -> String {
+    if text.len() <= MAX_INSTRUCTIONS_CHARS {
+        return text.to_owned();
+    }
+    let mut end = MAX_INSTRUCTIONS_CHARS;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 fn user_message(text: &str) -> ProjectedMessage {
@@ -1947,5 +1976,23 @@ mod tests {
         let capped = limit_tool_result("0123456789", 4);
         assert!(capped.starts_with("0123"));
         assert!(capped.ends_with("[tool result truncated]"));
+    }
+
+    #[test]
+    fn custom_review_instructions_override_the_default() {
+        let config = AgentReviewConfig {
+            instructions: "  custom prompt  ".into(),
+            ..Default::default()
+        };
+        assert_eq!(review_instructions(&config), "custom prompt");
+        assert_eq!(
+            review_instructions(&AgentReviewConfig::default()),
+            REVIEW_INSTRUCTIONS
+        );
+        let config = AgentReviewConfig {
+            instructions: "x".repeat(MAX_INSTRUCTIONS_CHARS + 100),
+            ..Default::default()
+        };
+        assert_eq!(review_instructions(&config).len(), MAX_INSTRUCTIONS_CHARS);
     }
 }

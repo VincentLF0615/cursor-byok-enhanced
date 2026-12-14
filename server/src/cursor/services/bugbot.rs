@@ -61,6 +61,9 @@ pub struct AgentReviewConfig {
     pub model: String,
     #[serde(default)]
     pub budget: AgentReviewBudget,
+    /// Custom review prompt. Empty keeps the engine's built-in instructions.
+    #[serde(default)]
+    pub instructions: String,
 }
 
 impl AgentReviewConfig {
@@ -95,6 +98,7 @@ mod tests {
             mode: AgentReviewMode::Magpie,
             model: String::new(),
             budget: AgentReviewBudget::default(),
+            instructions: String::new(),
         };
         assert!(!config.local());
         config.model = "group/opus".into();
@@ -107,6 +111,7 @@ mod tests {
             mode: AgentReviewMode::Official,
             model: "group/opus".into(),
             budget: AgentReviewBudget::default(),
+            instructions: String::new(),
         };
         assert!(!config.local());
     }

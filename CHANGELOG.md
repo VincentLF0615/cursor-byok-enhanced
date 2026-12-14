@@ -3,6 +3,12 @@
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
+## 0.2.30 — 2026-12-14
+
+- **新增（自定义 Agent Review 提示词）**：`agentReview.instructions` 支持控制台编辑 review 系统提示词；空值使用内置默认，控制台「恢复默认提示词」把编辑框还原为默认文本。引擎限制 32K 字符（UTF-8 安全截断），控制台侧限制 16K。
+- **测试**：新增自定义提示词、空白回落与超长截断用例；`cargo test -p cursor-server` 203 通过，严格 clippy 无警告。
+- 版本号升至 0.2.30。
+
 ## 0.2.29 — 2026-12-14
 
 - **修复（Agent Review 上下文去重过激）**：0.2.28 把「diff 完整包含」当成文件已完整可见，导致 247 个上下文文件全部跳过，模型只能看到 8.7K 的 hunk、随即请求 `read`。实际上 diff 只含 hunk 行，未改动的上下文仍然重要。现在不再整份去重：上下文文件统一按 diff hunk 行号 ±20 行切片，并限制在输入预算的 40% 内（实测输入约 30–50K，仍远低于旧版 169K）。
