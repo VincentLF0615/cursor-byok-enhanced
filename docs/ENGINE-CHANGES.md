@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.27**，对应插件 `0.2.74`。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.31**，对应插件 `0.2.77`。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -11,6 +11,7 @@
 | 领域 | 改动 | 主要文件 |
 |---|---|---|
 | 上行协议 | `data_binary` / hex 双编码；容忍 3.27 tag 7；模型无关 append 路由到本地 | `api/cursor/bidi.rs`、`api/cursor/handlers.rs`、`protocols/cursor/agent_v1.proto` |
+| 请求协议 | HTTP/1.0 `RunPoll`、HTTP/2 `AgentService/Run` 双向流、Agent Review bidi/poll、GetServerConfig 随协议选择放开、hudsucker 保留上游 h2 | `api/cursor/run_poll.rs`、`local_app/agent_stream.rs`、`api/cursor/bugbot.rs`、`cursor/services/server_config.rs`、`vendor/hudsucker` |
 | 无头入口 | 新增 `cursor-magpie-bridge` 二进制、目录热更新、CA 初始化、生命周期 | `bin/cursor-magpie-bridge.rs`、`config.rs`、`local_app/mod.rs` |
 | Statsig / 目录 | 后台任务 gate、agent host gate、djb2 十进制、`LocalCatalogOnly`、Auto 隐藏、合并降级 | `cursor/services/analytics.rs`、`cursor/services/model_catalog.rs` |
 | 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
@@ -64,6 +65,21 @@ Cursor 3.27 在 tag 7 发送非长度分隔的 wire type。上游声明 `optiona
 ### 1.5 用户消息 id 稳定化
 
 agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在缺失时用文本摘要生成 `local:<base64>`（`BlobId::digest(text)`），保证重试幂等，不会产生重复回合。改动位于 `compile/break_messages.rs` 与 `compile/run.rs`。
+
+### 1.6 请求协议兼容（HTTP/1.0 / HTTP/1.1 / HTTP/2，新旧版本）
+
+**现象**：旧版 Grok Build 强制 HTTP/1.1 SSE（`disableHttp2: true`），3.34+ 由 `grok-agents` daemon 通过 `--http-compatibility` 选择协议；开启 HTTP/2 后 Agent 请求走 `AgentService/Run` 双向流（Connect bidi，大消息带 gzip 压缩标记），HTTP/1.0 模式走 `AgentService/RunPoll` 长轮询（`BidiPollResponse.data` 为十六进制 `AgentServerMessage`），原引擎只实现了 `RunSSE` + `BidiAppend`。
+
+**机制**：
+
+- `local_app/agent_stream.rs`：代理内直接处理 HTTP/2 `AgentService/Run`。按 Connect envelope 增量拆帧，支持 `0x01` 压缩位与 `connect-content-encoding: gzip`；首个 RunRequest 的模型属于本地目录时进入本地传输（逐帧复用 `BidiAppend` 的校验/路由逻辑），否则保留原始前缀并交还 hudsucker 透传上游。响应直接流式返回 OutputHub 的 Connect 帧。
+- `api/cursor/run_poll.rs`：`RunPoll` 本地长轮询。OutputHub 历史回放 + 每 run 持久化 `seqno` 游标，保证跨 poll 请求序号连续；结束时返回 `eof=true` 与 Connect end-stream。上游 run 沿用 RunSSE 的转发与 generation 清理。
+- `api/cursor/bugbot.rs`：Agent Review 增加 HTTP/2 `StreamBugBotAgentic` 双向流与 HTTP/1.0 `StreamBugBotAgenticPoll` 两个本地入口，复用同一 review 会话流。
+- `cursor/services/server_config.rs`：读取 `CURSOR_BRIDGE_HTTP_PROTOCOL`；`auto` 与显式 `http2` 时省略 `http2_config=FORCE_ALL_DISABLED`（跟随 Grok Build 默认），`http1.1`/`http1.0` 与未设置时保持强制 HTTP/1.1 兜底（新旧客户端都读同一对 `disableHttp2`/`disableHttp1SSE` 设置）。
+- `vendor/hudsucker`：内置补丁保留转发请求的 HTTP/2 版本（原版 `normalize_request` 无条件降为 HTTP/1.1），使官方模型的 h2 双向流可端到端透传；改写为本地后端的请求在处理器中显式设为 HTTP/1.1。
+- `protocol/connect.rs` 与 `protocol/proto.rs`：补充零拷贝拆帧、gzip 解包与 `BidiPollRequest/Response` 类型。
+
+**测试**：`connect` 拆帧/解压单测、`local_app::agent_stream` 本地 h2 流与官方透传单测、`bugbot` 轮询包装单测、`server_config` 协议档位单测，以及 `server/tests/protocol_modes.rs` 的 RunPoll 本地/上游端到端用例。
 
 ---
 

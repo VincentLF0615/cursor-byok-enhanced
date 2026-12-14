@@ -33,6 +33,10 @@ struct RegistryInner {
     local: Mutex<HashMap<String, LocalTransport>>,
     next_local_generation: AtomicU64,
     upstream: Mutex<HashMap<String, u64>>,
+    /// Next `BidiPollResponse.seqno` for each run served through RunPoll.
+    /// The output hub replays history to every new subscription, so this
+    /// cursor must live across separate poll requests.
+    poll_sequences: Mutex<HashMap<String, Arc<tokio::sync::Mutex<i64>>>>,
     route_changed: Notify,
     store: Store,
     traces: CursorTraceService,
@@ -116,6 +120,7 @@ impl TransportRegistry {
                 local: Mutex::new(HashMap::new()),
                 next_local_generation: AtomicU64::new(1),
                 upstream: Mutex::new(HashMap::new()),
+                poll_sequences: Mutex::new(HashMap::new()),
                 route_changed: Notify::new(),
                 traces: CursorTraceService::new(store.clone()),
                 conversations: ConversationRegistry::new(
@@ -212,10 +217,23 @@ impl TransportRegistry {
                     .is_some_and(|transport| transport.generation == generation)
                 {
                     local.remove(&request_id);
+                    drop(local);
+                    registry.poll_sequences.lock().await.remove(&request_id);
                 }
             }
         });
         Ok(handle)
+    }
+
+    /// Durable sequence cursor shared by all `RunPoll` requests of one run.
+    pub async fn poll_sequence(&self, request_id: &str) -> Arc<tokio::sync::Mutex<i64>> {
+        self.inner
+            .poll_sequences
+            .lock()
+            .await
+            .entry(request_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0)))
+            .clone()
     }
 
     pub async fn local(&self, request_id: &str) -> Option<TransportHandle> {
@@ -292,6 +310,7 @@ impl TransportRegistry {
         self.inner.conversations.shutdown().await;
         let handles = std::mem::take(&mut *self.inner.local.lock().await);
         self.inner.upstream.lock().await.clear();
+        self.inner.poll_sequences.lock().await.clear();
         for transport in handles.into_values() {
             transport.handle.disconnect().await;
             let _ = tokio::time::timeout(

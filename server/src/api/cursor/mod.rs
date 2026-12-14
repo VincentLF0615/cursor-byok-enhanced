@@ -2,8 +2,9 @@
 
 pub mod bidi;
 pub mod bugbot;
-mod handlers;
+pub(crate) mod handlers;
 pub mod proxy;
+mod run_poll;
 mod run_sse;
 
 pub use handlers::{router, router_with_agent_review, router_with_upstream};

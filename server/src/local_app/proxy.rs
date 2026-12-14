@@ -13,9 +13,12 @@ use parking_lot::RwLock;
 
 use crate::{
     api::cursor::proxy::UPSTREAM_URL_HEADER,
-    cursor::services::{
-        bugbot::{is_bugbot_path, AgentReviewConfig},
-        tab::is_tab_path,
+    cursor::{
+        services::{
+            bugbot::{is_bugbot_path, AgentReviewConfig},
+            tab::is_tab_path,
+        },
+        transport::TransportRegistry,
     },
     store::TabMode,
     Error, Result,
@@ -53,6 +56,7 @@ impl ProxyRuntime {
         requested_port: u16,
         tab_mode: Arc<RwLock<TabMode>>,
         agent_review: Arc<RwLock<AgentReviewConfig>>,
+        registry: Option<TransportRegistry>,
     ) -> Result<(String, u16)> {
         if let Some(url) = self.url() {
             return Ok((url, self.port.unwrap_or_default()));
@@ -69,6 +73,7 @@ impl ProxyRuntime {
                 backend,
                 tab_mode,
                 agent_review,
+                registry,
             })
             .with_graceful_shutdown(async move {
                 let _ = done.await;
@@ -115,6 +120,7 @@ struct CursorRelay {
     backend: SocketAddr,
     tab_mode: Arc<RwLock<TabMode>>,
     agent_review: Arc<RwLock<AgentReviewConfig>>,
+    registry: Option<TransportRegistry>,
 }
 
 impl HttpHandler for CursorRelay {
@@ -124,6 +130,17 @@ impl HttpHandler for CursorRelay {
         mut request: Request<Body>,
     ) -> RequestOrResponse {
         let original = request.uri().clone();
+        // HTTP/2 collapses a run into one bidirectional `AgentService/Run`
+        // stream. Answering it directly here keeps the request and response
+        // bodies streaming end to end; rebuilding it as an HTTP/1 backend call
+        // would serialize the two directions.
+        if is_cursor_host(original.host().unwrap_or_default())
+            && original.path() == super::agent_stream::RUN_PATH
+        {
+            if let Some(registry) = self.registry.clone() {
+                return super::agent_stream::handle(registry, request, original).await;
+            }
+        }
         let locally_routed = should_route_locally(
             original.path(),
             *self.tab_mode.read(),
@@ -139,6 +156,10 @@ impl HttpHandler for CursorRelay {
                 .unwrap_or("/");
             if let Ok(uri) = format!("http://{}{}", self.backend, path).parse::<Uri>() {
                 *request.uri_mut() = uri;
+                // The local backend speaks HTTP/1.1 for these rewritten calls;
+                // upstream requests keep the incoming HTTP/2 version so the
+                // patched forwarder can negotiate h2 with Cursor.
+                *request.version_mut() = hudsucker::hyper::Version::HTTP_11;
             }
         }
         request.into()
@@ -173,6 +194,7 @@ fn is_local_path(path: &str) -> bool {
     matches!(
         path,
         "/agent.v1.AgentService/RunSSE"
+            | "/agent.v1.AgentService/RunPoll"
             | "/aiserver.v1.BidiService/BidiAppend"
             | "/aiserver.v1.AiService/AvailableDocs"
             | "/aiserver.v1.DashboardService/GetEffectiveUserPlugins"

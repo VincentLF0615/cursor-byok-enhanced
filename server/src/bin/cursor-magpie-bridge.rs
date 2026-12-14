@@ -88,7 +88,7 @@ fn catalogue(bytes: &[u8]) -> Result<Vec<ModelConfigInput>, Box<dyn std::error::
             "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
             "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
             "context_window_tokens":m.context.filter(|v| *v > 0),
-            "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.30"}
+            "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.31"}
         });
         if let Some(endpoint) = openai_endpoint {
             value["openai_endpoint"] = json!(endpoint);
@@ -128,11 +128,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.30");
+        println!("0.2.31");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.30\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.31\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -216,6 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let harness = CursorHarness::new(store.clone())?;
     harness.set_agent_review(agent_review);
     harness.set_backend_addr(address);
+    harness.set_transport_registry(registry.clone());
     let proxy = harness.start_proxy_only().await?;
     let shutdown = CancellationToken::new();
     let cancel = shutdown.clone();

@@ -23,3 +23,8 @@ incremental = false
 
 [profile.test.package."*"]
 debug = 0
+
+# Preserve HTTP/2 on forwarded upstream requests (see vendor/hudsucker); the
+# unmodified crate forces every proxied request to HTTP/1.1.
+[patch.crates-io]
+hudsucker = { path = "vendor/hudsucker" }

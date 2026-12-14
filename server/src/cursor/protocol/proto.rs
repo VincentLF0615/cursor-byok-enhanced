@@ -26,6 +26,29 @@ pub mod aiserver {
             pub data_binary: Vec<u8>,
         }
 
+        /// HTTP/1.0 compatibility mode polls one server message per request.
+        /// `start_request` marks the first poll of a run; the request id is the
+        /// same one used by the paired `BidiAppend` calls.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct BidiPollRequest {
+            #[prost(message, optional, tag = "1")]
+            pub request_id: Option<BidiRequestId>,
+            #[prost(bool, optional, tag = "2")]
+            pub start_request: Option<bool>,
+        }
+
+        /// `data` is the hex-encoded serialized server message; `seqno` starts
+        /// at zero for one run and increases by one per delivered message.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct BidiPollResponse {
+            #[prost(int64, tag = "1")]
+            pub seqno: i64,
+            #[prost(string, tag = "2")]
+            pub data: String,
+            #[prost(bool, optional, tag = "3")]
+            pub eof: Option<bool>,
+        }
+
         /// Commit message generation request. Only the fields the local
         /// generator consumes are decoded; credentials and heavyweight context
         /// fields are intentionally left to prost's unknown-field skipping.

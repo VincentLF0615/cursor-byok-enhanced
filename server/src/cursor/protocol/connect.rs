@@ -1,10 +1,15 @@
 //! Encodes and decodes Connect protocol frames.
+use std::io::Read as _;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 use serde::Serialize;
 
 use crate::{Error, Result};
 
+/// Per-envelope flag: the payload is compressed with the encoding named by
+/// `Connect-Content-Encoding` (gzip for Grok Build's Connect transport).
+pub const COMPRESSED_FLAG: u8 = 0x01;
 pub const END_STREAM_FLAG: u8 = 0x02;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +108,51 @@ pub fn decode_unary<M: Message + Default>(body: &[u8]) -> Result<M> {
     Ok(M::decode(body)?)
 }
 
+/// Takes one complete envelope off the front of `buffer`.
+///
+/// Returns `None` when the buffer does not yet hold a complete frame; the
+/// caller keeps the bytes and appends the next network chunk.
+pub fn take_frame(buffer: &mut BytesMut) -> Option<(u8, Bytes)> {
+    if buffer.len() < 5 {
+        return None;
+    }
+    let length = u32::from_be_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]) as usize;
+    let total = 5usize.checked_add(length)?;
+    if buffer.len() < total {
+        return None;
+    }
+    let frame = buffer.split_to(total).freeze();
+    let flags = frame[0];
+    Some((flags, frame.slice(5..)))
+}
+
+/// Decompresses one Connect envelope payload when its compressed flag is set.
+///
+/// The streaming transport compresses individual messages above its threshold
+/// (1024 bytes by default) and announces the codec in
+/// `Connect-Content-Encoding`. Unary methods use HTTP `Content-Encoding`
+/// instead, which the axum decompression layer already removes.
+pub fn unpack_payload(flags: u8, payload: Bytes, encoding: Option<&str>) -> Result<Bytes> {
+    if flags & COMPRESSED_FLAG == 0 {
+        return Ok(payload);
+    }
+    let encoding = encoding.unwrap_or("gzip").trim().to_ascii_lowercase();
+    match encoding.as_str() {
+        "identity" | "" => Ok(payload),
+        "gzip" | "x-gzip" => {
+            let mut decoder = flate2::read::GzDecoder::new(payload.as_ref());
+            let mut output = Vec::new();
+            decoder.read_to_end(&mut output).map_err(|error| {
+                Error::Protocol(format!("invalid gzip Connect payload: {error}"))
+            })?;
+            Ok(Bytes::from(output))
+        }
+        other => Err(Error::Protocol(format!(
+            "unsupported Connect compression: {other}"
+        ))),
+    }
+}
+
 pub fn decode_frames(mut body: &[u8]) -> Result<Vec<(u8, Bytes)>> {
     let mut frames = Vec::new();
     while !body.is_empty() {
@@ -119,4 +169,53 @@ pub fn decode_frames(mut body: &[u8]) -> Result<Vec<(u8, Bytes)>> {
         body = &body[length..];
     }
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use flate2::{write::GzEncoder, Compression};
+
+    use super::*;
+
+    #[test]
+    fn take_frame_waits_for_complete_envelopes() {
+        let mut buffer = BytesMut::from(&[0u8, 0, 0, 0, 3, 1, 2, 3, 0, 0, 0, 0, 1, 9][..]);
+        let (flags, payload) = take_frame(&mut buffer).expect("complete frame");
+        assert_eq!((flags, payload.as_ref()), (0, &[1u8, 2, 3][..]));
+        assert_eq!(buffer.as_ref(), &[0, 0, 0, 0, 1, 9]);
+        let (flags, payload) = take_frame(&mut buffer).expect("second frame");
+        assert_eq!((flags, payload.as_ref()), (0, &[9u8][..]));
+        assert!(buffer.is_empty());
+
+        let mut partial = BytesMut::from(&[0u8, 0, 0, 0, 3, 1][..]);
+        assert!(take_frame(&mut partial).is_none());
+        assert_eq!(partial.len(), 6, "incomplete envelopes stay buffered");
+    }
+
+    #[test]
+    fn unpack_payload_gunzips_only_flagged_frames() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"hello").unwrap();
+        let gz = encoder.finish().unwrap();
+
+        let unpacked = unpack_payload(COMPRESSED_FLAG, Bytes::from(gz.clone()), Some("gzip"))
+            .expect("gzip payload");
+        assert_eq!(unpacked.as_ref(), b"hello");
+        assert_eq!(
+            unpack_payload(0, Bytes::from_static(b"plain"), None)
+                .unwrap()
+                .as_ref(),
+            b"plain"
+        );
+        assert_eq!(
+            unpack_payload(COMPRESSED_FLAG, Bytes::from(gz.clone()), Some("identity"))
+                .unwrap()
+                .len(),
+            gz.len()
+        );
+        assert!(unpack_payload(COMPRESSED_FLAG, Bytes::from_static(b"x"), Some("br")).is_err());
+        assert!(unpack_payload(COMPRESSED_FLAG, Bytes::from_static(b"x"), Some("gzip")).is_err());
+    }
 }

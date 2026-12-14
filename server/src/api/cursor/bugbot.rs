@@ -19,16 +19,22 @@ use axum::{
     extract::{Extension, State},
     http::{header, HeaderValue, Request, Response, StatusCode},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
+use http_body_util::BodyExt;
 use parking_lot::Mutex;
+use prost::Message;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     cursor::{
-        protocol::{connect, proto::agent::v1 as agent, proto::aiserver::v1 as ai},
+        protocol::{
+            connect::{self, END_STREAM_FLAG},
+            proto::agent::v1 as agent,
+            proto::aiserver::v1 as ai,
+        },
         services::bugbot::{AgentReviewBudget, AgentReviewConfig},
         transport::TransportRegistry,
     },
@@ -219,25 +225,8 @@ pub async fn sse_handler(
             "bugbot request_id is required".into(),
         ));
     }
+    let (model_hash, budget) = resolve_review_model(&bugbot, &registry).await?;
     let receiver = bugbot.subscribe(&request_id.request_id);
-    // The provider routes by model hash; the console names the review model by
-    // its Magpie catalogue id, so resolve it before the session starts.
-    let model = registry
-        .store()
-        .model_by_id(bugbot.config.model.trim())
-        .await?
-        .ok_or_else(|| {
-            crate::Error::Provider(format!(
-                "unknown Agent Review model: {}",
-                bugbot.config.model
-            ))
-        })?;
-    let budget = review_budget(
-        model.context_window_tokens,
-        model.max_output_tokens(),
-        bugbot.config.budget,
-    );
-    let model_hash = model.model_hash;
     tracing::info!(
         request_id = %request_id.request_id,
         model = bugbot.config.model,
@@ -267,6 +256,230 @@ pub async fn sse_handler(
         .headers_mut()
         .insert("connect-protocol-version", HeaderValue::from_static("1"));
     Ok(response)
+}
+
+async fn resolve_review_model(
+    bugbot: &BugbotRegistry,
+    registry: &TransportRegistry,
+) -> Result<(String, ReviewBudget)> {
+    // The provider routes by model hash; the console names the review model by
+    // its Magpie catalogue id, so resolve it before the session starts.
+    let model = registry
+        .store()
+        .model_by_id(bugbot.config.model.trim())
+        .await?
+        .ok_or_else(|| {
+            crate::Error::Provider(format!(
+                "unknown Agent Review model: {}",
+                bugbot.config.model
+            ))
+        })?;
+    let budget = review_budget(
+        model.context_window_tokens,
+        model.max_output_tokens(),
+        bugbot.config.budget,
+    );
+    Ok((model.model_hash, budget))
+}
+
+fn header_id(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("x-request-id")
+        .or_else(|| headers.get("x-original-request-id"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// POST /aiserver.v1.AiService/StreamBugBotAgentic (HTTP/2 bidi).
+///
+/// The HTTP/2 client speaks the same session protocol as the SSE path, but
+/// sends `StreamBugBotAgenticClientMessage` frames directly on the request
+/// stream instead of through BidiAppend.
+pub async fn bidi_handler(
+    State(registry): State<TransportRegistry>,
+    Extension(bugbot): Extension<BugbotRegistry>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    if !bugbot.local() {
+        return Err(crate::Error::Protocol(
+            "Agent Review local mode is disabled".into(),
+        ));
+    }
+    let (parts, mut body) = request.into_parts();
+    let request_id = header_id(&parts.headers).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let compression = parts
+        .headers
+        .get("connect-content-encoding")
+        .or_else(|| parts.headers.get("content-encoding"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let (model_hash, budget) = resolve_review_model(&bugbot, &registry).await?;
+    let receiver = bugbot.subscribe(&request_id);
+    tracing::info!(
+        request_id = %request_id,
+        model = bugbot.config.model,
+        model_hash = %model_hash,
+        input_budget_tokens = budget.input_tokens,
+        output_tokens = budget.output_tokens,
+        "bugbot bidi session opened"
+    );
+    let bugbot_task = bugbot.clone();
+    let request_id_task = request_id.clone();
+    tokio::spawn(async move {
+        let mut pending = BytesMut::new();
+        loop {
+            while let Some((flags, payload)) = connect::take_frame(&mut pending) {
+                if flags & END_STREAM_FLAG != 0 {
+                    return;
+                }
+                let payload = match connect::unpack_payload(flags, payload, compression.as_deref())
+                {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        tracing::warn!(%error, request_id = %request_id_task, "bugbot bidi frame could not be unpacked");
+                        continue;
+                    }
+                };
+                match ai::StreamBugBotAgenticClientMessage::decode(payload.as_ref()) {
+                    Ok(message) => {
+                        bugbot_task.deliver(&request_id_task, message);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, request_id = %request_id_task, "bugbot bidi frame did not decode");
+                    }
+                }
+            }
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        pending.extend_from_slice(data);
+                    }
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%error, request_id = %request_id_task, "bugbot bidi request body failed");
+                    return;
+                }
+                None => return,
+            }
+        }
+    });
+    let stream = session_stream(
+        bugbot.clone(),
+        registry.provider(),
+        request_id,
+        model_hash,
+        budget,
+        receiver,
+    );
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/connect+proto"),
+    );
+    response
+        .headers_mut()
+        .insert("connect-protocol-version", HeaderValue::from_static("1"));
+    Ok(response)
+}
+
+/// POST /aiserver.v1.AiService/StreamBugBotAgenticPoll (HTTP/1.0 mode).
+pub async fn poll_handler(
+    State(registry): State<TransportRegistry>,
+    Extension(bugbot): Extension<BugbotRegistry>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    if !bugbot.local() {
+        return Err(crate::Error::Protocol(
+            "Agent Review local mode is disabled".into(),
+        ));
+    }
+    let body = to_bytes(request.into_body(), usize::MAX)
+        .await
+        .map_err(|error| crate::Error::Protocol(format!("cannot read request body: {error}")))?;
+    let poll: ai::BidiPollRequest = connect::decode_unary(&body)?;
+    let request_id = poll
+        .request_id
+        .as_ref()
+        .map(|id| id.request_id.as_str())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| crate::Error::Protocol("bugbot request_id is required".into()))?
+        .to_owned();
+    let (model_hash, budget) = resolve_review_model(&bugbot, &registry).await?;
+    let receiver = bugbot.subscribe(&request_id);
+    tracing::info!(
+        request_id = %request_id,
+        model = bugbot.config.model,
+        model_hash = %model_hash,
+        input_budget_tokens = budget.input_tokens,
+        output_tokens = budget.output_tokens,
+        "bugbot poll session opened"
+    );
+    let frames = session_stream(
+        bugbot.clone(),
+        registry.provider(),
+        request_id,
+        model_hash,
+        budget,
+        receiver,
+    );
+    let stream = poll_response_stream(frames);
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/connect+proto"),
+    );
+    response
+        .headers_mut()
+        .insert("connect-protocol-version", HeaderValue::from_static("1"));
+    Ok(response)
+}
+
+/// Rewraps the session's Connect server-message envelopes as the seqno-indexed
+/// `BidiPollResponse` stream the HTTP/1.0 poll transport expects.
+fn poll_response_stream(
+    frames: impl tokio_stream::Stream<Item = std::result::Result<Bytes, Infallible>>,
+) -> impl tokio_stream::Stream<Item = std::result::Result<Bytes, Infallible>> {
+    async_stream::stream! {
+        let mut frames = Box::pin(frames);
+        let mut seqno = 0i64;
+        let mut ended = false;
+        while let Some(Ok(chunk)) = frames.next().await {
+            let Ok(decoded) = connect::decode_frames(&chunk) else {
+                continue;
+            };
+            for (flags, payload) in decoded {
+                if flags & END_STREAM_FLAG != 0 {
+                    ended = true;
+                    continue;
+                }
+                let poll = ai::BidiPollResponse {
+                    seqno,
+                    data: hex::encode(&payload),
+                    eof: None,
+                };
+                if let Ok(frame) = connect::encode_message(&poll) {
+                    seqno += 1;
+                    yield Ok::<Bytes, Infallible>(frame);
+                }
+            }
+            if ended {
+                break;
+            }
+        }
+        let eof = ai::BidiPollResponse {
+            seqno,
+            data: String::new(),
+            eof: Some(true),
+        };
+        if let Ok(frame) = connect::encode_message(&eof) {
+            yield Ok::<Bytes, Infallible>(frame);
+        }
+        yield Ok::<Bytes, Infallible>(connect::encode_end_stream());
+    }
 }
 
 fn session_stream(
@@ -1994,5 +2207,49 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(review_instructions(&config).len(), MAX_INSTRUCTIONS_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn poll_response_stream_rewraps_connect_messages_as_seqno_polls() {
+        let message = ai::StreamBugBotAgenticServerMessage {
+            message: Some(
+                ai::stream_bug_bot_agentic_server_message::Message::BugbotResponse(
+                    ai::StreamBugBotResponse {
+                        summary: Some("review done".into()),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        };
+        let frame = connect::encode_message(&message).unwrap();
+        let frames = futures_util::stream::iter(vec![Ok::<Bytes, Infallible>(frame)]);
+        let stream = poll_response_stream(frames);
+        let chunks: Vec<Bytes> = stream
+            .filter_map(|item| async move { item.ok() })
+            .collect()
+            .await;
+        assert_eq!(chunks.len(), 3, "message + eof + end stream");
+        let (flags, payload) = connect::decode_frames(&chunks[0]).unwrap().pop().unwrap();
+        assert_eq!(flags, 0);
+        let poll = ai::BidiPollResponse::decode(payload).unwrap();
+        assert_eq!(poll.seqno, 0);
+        assert_ne!(poll.eof, Some(true));
+        let decoded = ai::StreamBugBotAgenticServerMessage::decode(
+            hex::decode(&poll.data).unwrap().as_slice(),
+        )
+        .unwrap();
+        assert_eq!(decoded, message);
+
+        let (_, payload) = connect::decode_frames(&chunks[1]).unwrap().pop().unwrap();
+        let eof = ai::BidiPollResponse::decode(payload).unwrap();
+        assert_eq!(eof.seqno, 1);
+        assert_eq!(eof.eof, Some(true));
+        let (flags, _) = connect::decode_frames(&chunks[2]).unwrap().pop().unwrap();
+        assert_eq!(flags, END_STREAM_FLAG);
     }
 }

@@ -19,25 +19,30 @@ pub struct DecodedAppend {
     pub message: agent::AgentClientMessage,
 }
 
+/// The model an `AgentClientMessage` asks for, if it is a RunRequest. Both
+/// requested_model and model_details carry the id across Grok Build versions.
+pub fn model_id_of(message: &agent::AgentClientMessage) -> Option<&str> {
+    let agent::agent_client_message::Message::RunRequest(request) = message.message.as_ref()?
+    else {
+        return None;
+    };
+    request
+        .requested_model
+        .as_ref()
+        .map(|model| model.model_id.as_str())
+        .filter(|model| !model.is_empty())
+        .or_else(|| {
+            request
+                .model_details
+                .as_ref()
+                .map(|model| model.model_id.as_str())
+                .filter(|model| !model.is_empty())
+        })
+}
+
 impl DecodedAppend {
     pub fn model_id(&self) -> Option<&str> {
-        let agent::agent_client_message::Message::RunRequest(request) =
-            self.message.message.as_ref()?
-        else {
-            return None;
-        };
-        request
-            .requested_model
-            .as_ref()
-            .map(|model| model.model_id.as_str())
-            .filter(|model| !model.is_empty())
-            .or_else(|| {
-                request
-                    .model_details
-                    .as_ref()
-                    .map(|model| model.model_id.as_str())
-                    .filter(|model| !model.is_empty())
-            })
+        model_id_of(&self.message)
     }
 
     pub fn conversation_id(&self) -> Option<&str> {

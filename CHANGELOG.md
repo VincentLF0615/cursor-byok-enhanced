@@ -3,6 +3,16 @@
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
+## 0.2.31 — 2026-12-14
+
+- **新增（HTTP/1.0 轮询）**：实现 `AgentService/RunPoll` 本地长轮询（`api/cursor/run_poll.rs`）：OutputHub 历史回放 + 每 run 序号游标，兼容 `BidiPollResponse`（`data` 为十六进制 `AgentServerMessage`、`seqno` 跨 poll 连续、结束 `eof=true`）；上游 run 保持转发。
+- **新增（HTTP/2 双向流）**：实现 `AgentService/Run` Connect bidi 本地接管（`local_app/agent_stream.rs`）：增量拆帧、gzip 压缩帧（`0x01` 标志 + `Connect-Content-Encoding`）解压、首帧模型判定本地/上游；官方模型请求重建原始前缀后交还代理转发。
+- **新增（Agent Review 三协议）**：`StreamBugBotAgentic`（h2 bidi）与 `StreamBugBotAgenticPoll`（HTTP/1.0 poll）本地入口复用现有 review 会话。
+- **协议选择**：`GetServerConfig` 读取 `CURSOR_BRIDGE_HTTP_PROTOCOL`，`auto` 与显式 `http2` 时解除 `FORCE_ALL_DISABLED`（跟随 Grok Build 默认）；`http1.1`/`http1.0` 保持 HTTP/1.1 兜底。
+- **代理**：内置 `vendor/hudsucker` 补丁保留上游 HTTP/2 版本（不强制降级 HTTP/1.1），本地重写请求显式使用 HTTP/1.1；本地重写加入 `RunPoll` 路由。
+- **测试**：新增 Connect 拆帧/解压、h2 Run 本地与上游、Agent Review 轮询包装、`GetServerConfig` 档位单测，以及 `protocol_modes.rs` 的 RunPoll 端到端用例。
+- 版本号升至 0.2.31。
+
 ## 0.2.30 — 2026-12-14
 
 - **新增（自定义 Agent Review 提示词）**：`agentReview.instructions` 支持控制台编辑 review 系统提示词；空值使用内置默认，控制台「恢复默认提示词」把编辑框还原为默认文本。引擎限制 32K 字符（UTF-8 安全截断），控制台侧限制 16K。

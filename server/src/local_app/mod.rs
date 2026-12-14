@@ -1,5 +1,6 @@
 //! Exposes the local desktop application integration.
 mod account;
+mod agent_stream;
 mod ca;
 mod process;
 mod proxy;
@@ -13,6 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     cursor::services::bugbot::AgentReviewConfig,
+    cursor::transport::TransportRegistry,
     store::{Store, TabMode, TabSettings},
     Error, Result,
 };
@@ -88,6 +90,9 @@ struct Inner {
     backend_addr: RwLock<Option<SocketAddr>>,
     tab_mode: Arc<RwLock<TabMode>>,
     agent_review: Arc<RwLock<AgentReviewConfig>>,
+    /// Shared with the MITM proxy so HTTP/2 bidi `AgentService/Run` streams
+    /// can be served locally without bouncing through the HTTP/1 backend.
+    local_registry: RwLock<Option<TransportRegistry>>,
     proxy: Mutex<ProxyRuntime>,
 }
 
@@ -101,6 +106,7 @@ impl CursorHarness {
                 backend_addr: RwLock::new(None),
                 tab_mode: Arc::new(RwLock::new(TabMode::default())),
                 agent_review: Arc::new(RwLock::new(AgentReviewConfig::default())),
+                local_registry: RwLock::new(None),
                 proxy: Mutex::new(ProxyRuntime::default()),
             }),
         })
@@ -119,6 +125,12 @@ impl CursorHarness {
 
     pub fn set_backend_addr(&self, addr: SocketAddr) {
         *self.inner.backend_addr.write() = Some(addr);
+    }
+
+    /// Shares the local transport registry with the MITM proxy so HTTP/2 bidi
+    /// `AgentService/Run` streams are served without leaving the process.
+    pub fn set_transport_registry(&self, registry: TransportRegistry) {
+        *self.inner.local_registry.write() = Some(registry);
     }
 
     /// Run only the loopback proxy. The caller owns settings and process lifecycle.
@@ -141,6 +153,7 @@ impl CursorHarness {
         // Reuse the port persisted by a previous run so Cursor's `http.proxy`
         // keeps pointing at a live listener across bridge restarts.
         let requested_port = self.inner.store.port_settings().await?.proxy_port;
+        let registry = self.inner.local_registry.read().clone();
         let (url, actual_port) = proxy
             .start(
                 backend,
@@ -148,6 +161,7 @@ impl CursorHarness {
                 requested_port,
                 self.inner.tab_mode.clone(),
                 self.inner.agent_review.clone(),
+                registry,
             )
             .await?;
         if let Err(error) = self.inner.store.set_proxy_port(actual_port).await {
@@ -264,6 +278,7 @@ impl CursorHarness {
         let ca = self.inner.ca.load()?;
         let requested_port = self.inner.store.port_settings().await?.proxy_port;
         *self.inner.tab_mode.write() = self.inner.store.tab_settings().await?.mode;
+        let registry = self.inner.local_registry.read().clone();
         let (url, actual_port) = proxy
             .start(
                 backend_addr,
@@ -271,6 +286,7 @@ impl CursorHarness {
                 requested_port,
                 self.inner.tab_mode.clone(),
                 self.inner.agent_review.clone(),
+                registry,
             )
             .await?;
         if let Err(error) = self.inner.store.set_proxy_port(actual_port).await {

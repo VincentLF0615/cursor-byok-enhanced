@@ -14,7 +14,7 @@ use crate::{
         bidi,
         bugbot::{self, BugbotRegistry},
         proxy::{self, CursorProxy},
-        run_sse,
+        run_poll, run_sse,
     },
     cursor::{
         conversation::TransportCommand,
@@ -78,10 +78,19 @@ fn router_with_proxy(
     Router::new()
         .route("/__byok-api__/healthz", get(health))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
+        .route("/agent.v1.AgentService/RunPoll", post(run_poll_handler))
         .route("/aiserver.v1.BidiService/BidiAppend", post(bidi_handler))
+        .route(
+            "/aiserver.v1.AiService/StreamBugBotAgentic",
+            post(bugbot::bidi_handler),
+        )
         .route(
             "/aiserver.v1.AiService/StreamBugBotAgenticSSE",
             post(bugbot::sse_handler),
+        )
+        .route(
+            "/aiserver.v1.AiService/StreamBugBotAgenticPoll",
+            post(bugbot::poll_handler),
         )
         .route(
             "/aiserver.v1.AiService/AvailableDocs",
@@ -261,6 +270,43 @@ async fn run_sse_handler(
     }
 }
 
+async fn run_poll_handler(
+    State(registry): State<TransportRegistry>,
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    let (parts, body) = buffered(request).await?;
+    let request: ai::BidiPollRequest = connect::decode_unary(&body)?;
+    let request_id = request
+        .request_id
+        .as_ref()
+        .map(|id| id.request_id.as_str())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| crate::Error::Protocol("RunPoll request_id is required".into()))?
+        .to_owned();
+    let route = registry.wait_route(&request_id).await;
+    let trace = registry.trace(&request_id);
+    trace.resume();
+    trace.request(
+        "run_poll_request",
+        body.clone(),
+        serde_json::json!({"request_id": request_id}),
+    );
+    match route {
+        crate::cursor::transport::TransportRoute::Local => {
+            run_poll::stream(&registry, &request_id).await
+        }
+        crate::cursor::transport::TransportRoute::Upstream(generation) => {
+            let response = proxy::forward(
+                Extension(proxy),
+                Request::from_parts(parts, Body::from(body)),
+            )
+            .await?;
+            Ok(run_poll::upstream(registry, request_id, generation, response, Some(trace)).await)
+        }
+    }
+}
+
 async fn bidi_handler(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
@@ -382,9 +428,7 @@ async fn bidi_handler(
     let trace = registry.trace(&decoded.request_id);
     let local = if let Some(model_id) = decoded.model_id() {
         // 插件模型 ID 只在本地有意义,永远不转发到 Cursor 官方上游。
-        if model_id.starts_with(crate::plugin::ADAPTER_ID_PREFIX)
-            || registry.store().model(model_id).await?.is_some()
-        {
+        if is_local_model(&registry, model_id).await? {
             tracing::info!(
                 request_id = decoded.request_id,
                 model_id,
@@ -443,6 +487,66 @@ async fn bidi_handler(
         )
         .await;
     }
+    route_local_append(
+        &registry,
+        &parts.headers,
+        decoded,
+        &trace,
+        &body,
+        &trace_metadata,
+    )
+    .await?;
+    let mut response = Response::new(axum::body::Body::empty());
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/proto"),
+    );
+    Ok(response)
+}
+
+/// The empty protobuf acknowledgement BidiAppend returns on success.
+fn accepted_response() -> Response<Body> {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/proto"),
+    );
+    response
+}
+
+/// Whether a model id belongs to the bridge catalogue (or a local plugin
+/// adapter), i.e. the request must be served locally instead of forwarded to
+/// the Cursor upstream.
+pub(crate) async fn is_local_model(registry: &TransportRegistry, model_id: &str) -> Result<bool> {
+    if model_id.starts_with(crate::plugin::ADAPTER_ID_PREFIX) {
+        return Ok(true);
+    }
+    Ok(registry.store().model(model_id).await?.is_some())
+}
+
+/// Whether a locally routed append was queued or resolved as an idempotent
+/// duplicate of an already accepted background completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalAppendOutcome {
+    Accepted,
+    Duplicate,
+}
+
+/// Routes one already-decoded client message into the local transport,
+/// including parent/background-completion validation and idempotent completion
+/// retries. Shared by `BidiAppend` (HTTP/1.1 modes) and the proxied HTTP/2
+/// `AgentService/Run` stream.
+pub(crate) async fn route_local_append(
+    registry: &TransportRegistry,
+    headers: &HeaderMap,
+    decoded: bidi::DecodedAppend,
+    trace: &crate::cursor::services::observability::CursorTraceRecorder,
+    trace_body: &Bytes,
+    trace_metadata: &serde_json::Value,
+) -> Result<LocalAppendOutcome> {
+    let conversation_id = decoded.conversation_id().map(str::to_owned);
     // A transport that already carries its parent does not need the parent
     // headers repeated: Grok Build sends the follow-up appends of a completion
     // stream (heartbeats, exec results) without them, and rejecting those would
@@ -460,10 +564,10 @@ async fn bidi_handler(
     let parent = if parent_known {
         None
     } else {
-        match parent_headers(&parts.headers, completion_tool_call_id) {
+        match parent_headers(headers, completion_tool_call_id) {
             Ok(parent) => {
                 if completion_tool_call_id.is_some()
-                    && !parts.headers.contains_key("x-parent-agent-tool-call-id")
+                    && !headers.contains_key("x-parent-agent-tool-call-id")
                 {
                     tracing::info!(
                         request_id = %decoded.request_id,
@@ -482,15 +586,10 @@ async fn bidi_handler(
                         .get("action_type")
                         .and_then(|value| value.as_str())
                         .unwrap_or("none"),
-                    has_parent_request_id = parts.headers.contains_key("x-parent-request-id"),
-                    has_parent_tool_call_id = parts
-                        .headers
-                        .contains_key("x-parent-agent-tool-call-id"),
-                    has_root_parent_request_id = parts
-                        .headers
-                        .contains_key("x-root-parent-request-id"),
-                    direct_meta_parent_child_subagent = parts
-                        .headers
+                    has_parent_request_id = headers.contains_key("x-parent-request-id"),
+                    has_parent_tool_call_id = headers.contains_key("x-parent-agent-tool-call-id"),
+                    has_root_parent_request_id = headers.contains_key("x-root-parent-request-id"),
+                    direct_meta_parent_child_subagent = headers
                         .contains_key("x-direct-meta-parent-child-subagent"),
                     completion_tool_call_id = completion_tool_call_id.unwrap_or(""),
                     "rejecting bidi append with incomplete parent headers"
@@ -512,9 +611,9 @@ async fn bidi_handler(
                 } else {
                     trace.request(
                         "bidi_request",
-                        body,
+                        trace_body.clone(),
                         trace_outcome(
-                            trace_metadata,
+                            trace_metadata.clone(),
                             false,
                             "invalid_parent",
                             Some(error.to_string()),
@@ -532,9 +631,9 @@ async fn bidi_handler(
         {
             trace.request(
                 "bidi_request",
-                body,
+                trace_body.clone(),
                 trace_outcome(
-                    trace_metadata,
+                    trace_metadata.clone(),
                     false,
                     "invalid_completion",
                     Some(error.to_string()),
@@ -570,10 +669,10 @@ async fn bidi_handler(
                 // would truncate the request that is still running.
                 trace.request(
                     "bidi_request",
-                    body,
-                    trace_outcome(trace_metadata, true, "duplicate_completion", None),
+                    trace_body.clone(),
+                    trace_outcome(trace_metadata.clone(), true, "duplicate_completion", None),
                 );
-                return Ok(accepted_response());
+                return Ok(LocalAppendOutcome::Duplicate);
             }
             let handle = registry
                 .get_or_create_for_append(&decoded.request_id, decoded.model_id().is_some())
@@ -586,50 +685,35 @@ async fn bidi_handler(
             );
             trace.request(
                 "bidi_request",
-                body,
-                trace_outcome(trace_metadata, true, "duplicate_completion", None),
+                trace_body.clone(),
+                trace_outcome(trace_metadata.clone(), true, "duplicate_completion", None),
             );
-            return Ok(accepted_response());
+            return Ok(LocalAppendOutcome::Duplicate);
         }
     }
-    match bidi::append(&registry, decoded, parent).await {
-        Ok(_) => trace.request(
-            "bidi_request",
-            body,
-            trace_outcome(trace_metadata, true, "local", None),
-        ),
+    match bidi::append(registry, decoded, parent).await {
+        Ok(_) => {
+            trace.request(
+                "bidi_request",
+                trace_body.clone(),
+                trace_outcome(trace_metadata.clone(), true, "local", None),
+            );
+            Ok(LocalAppendOutcome::Accepted)
+        }
         Err(error) => {
             trace.request(
                 "bidi_request",
-                body,
+                trace_body.clone(),
                 trace_outcome(
-                    trace_metadata,
+                    trace_metadata.clone(),
                     false,
                     "command_rejected",
                     Some(error.to_string()),
                 ),
             );
-            return Err(error);
+            Err(error)
         }
     }
-    let mut response = Response::new(axum::body::Body::empty());
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/proto"),
-    );
-    Ok(response)
-}
-
-/// The empty protobuf acknowledgement BidiAppend returns on success.
-fn accepted_response() -> Response<Body> {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/proto"),
-    );
-    response
 }
 
 fn trace_outcome(
