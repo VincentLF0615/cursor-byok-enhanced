@@ -15,12 +15,52 @@ pub enum AgentReviewMode {
     Magpie,
 }
 
+impl AgentReviewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Magpie => "magpie",
+        }
+    }
+}
+
+/// How much review context the engine may send to the model. The values are
+/// input token ceilings; the model window can still lower them.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentReviewBudget {
+    Economy,
+    #[default]
+    Standard,
+    Deep,
+}
+
+impl AgentReviewBudget {
+    pub fn input_ceiling(self) -> u64 {
+        match self {
+            Self::Economy => 50_000,
+            Self::Standard => 100_000,
+            Self::Deep => 200_000,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Economy => "economy",
+            Self::Standard => "standard",
+            Self::Deep => "deep",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AgentReviewConfig {
     #[serde(default)]
     pub mode: AgentReviewMode,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub budget: AgentReviewBudget,
 }
 
 impl AgentReviewConfig {
@@ -54,6 +94,7 @@ mod tests {
         let mut config = AgentReviewConfig {
             mode: AgentReviewMode::Magpie,
             model: String::new(),
+            budget: AgentReviewBudget::default(),
         };
         assert!(!config.local());
         config.model = "group/opus".into();
@@ -65,8 +106,18 @@ mod tests {
         let config = AgentReviewConfig {
             mode: AgentReviewMode::Official,
             model: "group/opus".into(),
+            budget: AgentReviewBudget::default(),
         };
         assert!(!config.local());
+    }
+
+    #[test]
+    fn budgets_map_to_input_ceilings() {
+        assert_eq!(AgentReviewBudget::Economy.input_ceiling(), 50_000);
+        assert_eq!(AgentReviewBudget::default(), AgentReviewBudget::Standard);
+        assert_eq!(AgentReviewBudget::Standard.input_ceiling(), 100_000);
+        assert_eq!(AgentReviewBudget::Deep.input_ceiling(), 200_000);
+        assert_eq!(AgentReviewBudget::Deep.as_str(), "deep");
     }
 
     #[test]

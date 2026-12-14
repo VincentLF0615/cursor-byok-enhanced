@@ -3,6 +3,15 @@
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
+## 0.2.29 — 2026-12-14
+
+- **修复（Agent Review 上下文去重过激）**：0.2.28 把「diff 完整包含」当成文件已完整可见，导致 247 个上下文文件全部跳过，模型只能看到 8.7K 的 hunk、随即请求 `read`。实际上 diff 只含 hunk 行，未改动的上下文仍然重要。现在不再整份去重：上下文文件统一按 diff hunk 行号 ±20 行切片，并限制在输入预算的 40% 内（实测输入约 30–50K，仍远低于旧版 169K）。
+- **新增（上下文预算档位）**：`agentReview.budget` 支持 `economy` / `standard` / `deep`，输入上限分别约 50K / 100K / 200K token，仍按模型窗口收敛；控制台可选择，切换后引擎自动重启。
+- **新增（review 统计）**：每次本地 review 结束（完成、失败、达到轮次上限）原子写入 `data/agent-review-stats.json`（估算 token、预算、diff/context 的纳入/过滤/截断数量、轮次、问题数、工具是否可用、耗时），供控制台展示最近一次实际输入。
+- **上下文排序**：被 diff 引用的文件优先，同组内按改动量降序，避免少量大改被大量小文件淹没。
+- **测试**：新增上下文切片、预算档位、统计字段相关用例；`cargo test -p cursor-server` 202 通过，严格 clippy 无警告。
+- 版本号升至 0.2.29。
+
 ## 0.2.28 — 2026-12-14
 
 - **优化（Agent Review 上下文占用，issue #26 后续）**：用户反馈单次 review 占用 169K/200K token、缓存命中 0%。根因是输入预算写死 `600K` 字符且不感知模型窗口，每次必然吃满。现在改为 token 预算：默认 100K，按「模型窗口 − 输出预留 − 工具预留」收敛；小窗口同步缩小预留，避免算出 0 预算后提交空 review；发送给 provider 的 `max_tokens` 与预算使用同一个输出预留，保证 input + output 不超窗。

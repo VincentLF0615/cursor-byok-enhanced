@@ -8,7 +8,7 @@
 //! client to execute it over the agent exec protocol, and the final round
 //! returns structured bug reports.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     convert::Infallible,
     sync::Arc,
     time::{Duration, Instant},
@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cursor::{
         protocol::{connect, proto::agent::v1 as agent, proto::aiserver::v1 as ai},
-        services::bugbot::AgentReviewConfig,
+        services::bugbot::{AgentReviewBudget, AgentReviewConfig},
         transport::TransportRegistry,
     },
     model::{
@@ -72,14 +72,8 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 /// the review so tool rounds cannot overflow the window on their own.
 const MAX_TOOL_RESULT_CHARS: usize = 24_000;
 const TOTAL_TOOL_RESULT_CHARS: usize = 48_000;
-/// Standard review input budget. A full review context can reach ~1.1M
-/// tokens, which overflows every Magpie model, so the engine fills a bounded
-/// slice: the diff first, then context files that the diff references.
-/// The budget is measured with the shared token estimator and further capped
-/// by the selected model's context window.
-const STANDARD_INPUT_TOKENS: u64 = 100_000;
-/// Output reserved for the final review answer. It is also the `max_tokens`
-/// sent to the provider, so input + output stays inside the window.
+/// Review input budget presets live in `AgentReviewBudget`; the model window
+/// can still lower the result.
 const REVIEW_OUTPUT_TOKENS: u64 = 16_000;
 /// Room kept for tool results across the review rounds.
 const TOOL_RESULT_RESERVE_TOKENS: u64 = 16_000;
@@ -130,10 +124,16 @@ const SOURCE_EXTENSIONS: &[&str] = &[
 /// review would otherwise spend one timeout round rediscovering that.
 const TOOL_UNAVAILABLE_TTL: Duration = Duration::from_secs(3_600);
 /// Lines kept around a diff hunk when a context file is sliced, and the line
-/// window used for files attached without any diff hunk.
-const CONTEXT_WINDOW_LINES: i32 = 40;
+/// window used for files attached without any diff hunk. A bounded window is
+/// kept even when the diff fits: the diff only carries a few hunk lines, so
+/// the untouched surroundings still matter to a reviewer.
+const CONTEXT_WINDOW_LINES: i32 = 20;
 const CONTEXT_HEAD_LINES: usize = 200;
 const UNREFERENCED_CONTEXT_HEAD_LINES: usize = 120;
+/// Share of the input budget the context files may use. The diff gets the
+/// rest; without a cap a large diff would leave the reviewer without any
+/// surrounding context.
+const CONTEXT_BUDGET_PERCENT: u64 = 40;
 const TOOL_UNAVAILABLE_HINT: &str = "The client could not execute the tool. Do not request tools again; return the final JSON now using the diff, context files and any earlier tool results.";
 
 #[derive(Clone)]
@@ -229,7 +229,11 @@ pub async fn sse_handler(
                 bugbot.config.model
             ))
         })?;
-    let budget = review_budget(model.context_window_tokens, model.max_output_tokens());
+    let budget = review_budget(
+        model.context_window_tokens,
+        model.max_output_tokens(),
+        bugbot.config.budget,
+    );
     let model_hash = model.model_hash;
     tracing::info!(
         request_id = %request_id.request_id,
@@ -344,6 +348,7 @@ async fn run_review(job: ReviewJob) {
         )),
         ..Default::default()
     }));
+    let started = Instant::now();
     let rendered = render_input(&start, budget.input_tokens);
     tracing::info!(
         request_id = %request_id,
@@ -354,7 +359,6 @@ async fn run_review(job: ReviewJob) {
         diff_truncated = rendered.stats.diff_truncated,
         context_included = rendered.stats.context_included,
         context_dropped = rendered.stats.context_dropped,
-        context_deduplicated = rendered.stats.context_deduplicated,
         "bugbot review input rendered"
     );
     let mut history = vec![user_message(&rendered.text)];
@@ -388,6 +392,11 @@ async fn run_review(job: ReviewJob) {
             Ok(output) => output,
             Err(error) => {
                 tracing::warn!(request_id = %request_id, round, %error, "bugbot review failed");
+                let mut report =
+                    ReviewStatsReport::new(&config, &request_id, budget, &rendered.stats, started);
+                report.rounds = round;
+                report.status = "failed".into();
+                write_review_stats(&report);
                 let _ = frames.send(error_frame(&format!("Agent Review failed: {error}")));
                 let _ = frames.send(connect::encode_end_stream());
                 return;
@@ -450,7 +459,8 @@ async fn run_review(job: ReviewJob) {
         // A tool request after the client refused tool execution means the
         // model ignored the instruction; stop instead of looping without new
         // information.
-        let review = if action == "tool" && !output.tool.is_empty() {
+        let forced_stop = action == "tool" && !output.tool.is_empty();
+        let review = if forced_stop {
             Review {
                 summary: "Agent Review finished without local tool execution: the client did not run read/grep/ls.".into(),
                 reports: ai::BugReports::default(),
@@ -466,6 +476,17 @@ async fn run_review(job: ReviewJob) {
             tools_unavailable,
             "bugbot review finished"
         );
+        let mut report =
+            ReviewStatsReport::new(&config, &request_id, budget, &rendered.stats, started);
+        report.rounds = round + 1;
+        report.issues = review.reports.bug_reports.len();
+        report.tools_unavailable = tools_unavailable;
+        report.status = if forced_stop {
+            "incomplete".into()
+        } else {
+            "done".into()
+        };
+        write_review_stats(&report);
         let _ = frames.send(response_frame(ai::StreamBugBotResponse {
             bug_reports: Some(review.reports),
             status: Some(status(
@@ -480,6 +501,11 @@ async fn run_review(job: ReviewJob) {
         return;
     }
     tracing::warn!(request_id = %request_id, "bugbot review reached the iteration limit");
+    let mut report = ReviewStatsReport::new(&config, &request_id, budget, &rendered.stats, started);
+    report.rounds = max_rounds;
+    report.tools_unavailable = tools_unavailable;
+    report.status = "iteration_limit".into();
+    write_review_stats(&report);
     let _ = frames.send(response_frame(ai::StreamBugBotResponse {
         bug_reports: Some(ai::BugReports::default()),
         status: Some(status(
@@ -846,7 +872,6 @@ struct RenderStats {
     diff_truncated: usize,
     context_included: usize,
     context_dropped: usize,
-    context_deduplicated: usize,
     estimated_tokens: u64,
 }
 
@@ -907,11 +932,13 @@ impl TokenBudget {
     }
 }
 
-/// A context file with the diff ranges that mention it, if any.
+/// A context file with the diff ranges that mention it, if any, and how much
+/// that file changed. Files with larger changes are sliced first.
 struct ContextCandidate<'a> {
     block: &'a ai::CodeBlock,
     path: String,
     ranges: Option<Vec<(i32, i32)>>,
+    weight: i64,
 }
 
 /// Everything one local review needs. Grouped so the spawn site reads as one
@@ -928,6 +955,83 @@ struct ReviewJob {
     bugbot: BugbotRegistry,
 }
 
+/// Last review summary for the bridge console. Written atomically after every
+/// review so the UI can show what the engine actually sent instead of guessing
+/// from logs.
+#[derive(serde::Serialize)]
+struct ReviewStatsReport {
+    updated_at: String,
+    request_id: String,
+    model: String,
+    mode: String,
+    budget: String,
+    input_budget_tokens: u64,
+    output_tokens: u64,
+    estimated_tokens: u64,
+    diff_files: usize,
+    diff_included: usize,
+    diff_filtered: usize,
+    diff_truncated: usize,
+    context_included: usize,
+    context_dropped: usize,
+    rounds: usize,
+    issues: usize,
+    tools_unavailable: bool,
+    duration_ms: u64,
+    status: String,
+}
+
+impl ReviewStatsReport {
+    fn new(
+        config: &AgentReviewConfig,
+        request_id: &str,
+        budget: ReviewBudget,
+        stats: &RenderStats,
+        started: Instant,
+    ) -> Self {
+        Self {
+            updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            request_id: request_id.to_owned(),
+            model: config.model.clone(),
+            mode: config.mode.as_str().to_owned(),
+            budget: config.budget.as_str().to_owned(),
+            input_budget_tokens: budget.input_tokens,
+            output_tokens: budget.output_tokens,
+            estimated_tokens: stats.estimated_tokens,
+            diff_files: stats.diff_files,
+            diff_included: stats.diff_included,
+            diff_filtered: stats.diff_filtered,
+            diff_truncated: stats.diff_truncated,
+            context_included: stats.context_included,
+            context_dropped: stats.context_dropped,
+            rounds: 0,
+            issues: 0,
+            tools_unavailable: false,
+            duration_ms: started.elapsed().as_millis() as u64,
+            status: "running".into(),
+        }
+    }
+}
+
+/// Writes the report next to `bridge.db`. Failure is best-effort: a missing
+/// stats file must never fail the review itself.
+fn write_review_stats(report: &ReviewStatsReport) {
+    let Ok(dir) = crate::config::managed_data_dir() else {
+        return;
+    };
+    let path = dir.join("agent-review-stats.json");
+    let tmp = dir.join(format!(
+        "agent-review-stats.json.{}.tmp",
+        std::process::id()
+    ));
+    let Ok(json) = serde_json::to_vec_pretty(report) else {
+        return;
+    };
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 /// Token split for one review: what the prompt may use and what the answer may
 /// generate. The provider receives the same output value as `max_tokens`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -940,8 +1044,13 @@ struct ReviewBudget {
 /// keep room for the answer and for tool results, then apply a safety margin
 /// because the estimator under-counts code tokens. Small windows shrink both
 /// reservations so the review still runs instead of degrading to an empty
-/// prompt. Models without a configured window fall back to 200K.
-fn review_budget(window_tokens: Option<u64>, max_output_tokens: Option<u64>) -> ReviewBudget {
+/// prompt. The configured preset caps the input; models without a configured
+/// window fall back to 200K.
+fn review_budget(
+    window_tokens: Option<u64>,
+    max_output_tokens: Option<u64>,
+    preset: AgentReviewBudget,
+) -> ReviewBudget {
     let window = window_tokens.filter(|value| *value > 0).unwrap_or(200_000);
     let output = max_output_tokens
         .unwrap_or(REVIEW_OUTPUT_TOKENS)
@@ -950,7 +1059,9 @@ fn review_budget(window_tokens: Option<u64>, max_output_tokens: Option<u64>) -> 
         .max(1_024);
     let reserve = TOOL_RESULT_RESERVE_TOKENS.min(window / 8);
     let usable = window.saturating_sub(output).saturating_sub(reserve);
-    let input_tokens = (usable.saturating_mul(4) / 5).min(STANDARD_INPUT_TOKENS);
+    let input_tokens = (usable.saturating_mul(4) / 5)
+        .min(preset.input_ceiling())
+        .min(usable);
     ReviewBudget {
         input_tokens,
         output_tokens: output,
@@ -977,7 +1088,7 @@ fn render_input(start: &ai::StreamBugBotRequest, budget_tokens: u64) -> Rendered
     }
 
     let mut diff_ranges: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
-    let mut full_files: HashSet<String> = HashSet::new();
+    let mut diff_weights: HashMap<String, i64> = HashMap::new();
 
     if let Some(diff) = &start.git_diff {
         let mut files: Vec<&ai::FileDiff> = Vec::new();
@@ -988,6 +1099,8 @@ fn render_input(start: &ai::StreamBugBotRequest, budget_tokens: u64) -> Rendered
                 stats.diff_filtered += 1;
                 continue;
             }
+            let weight = i64::from(file.added.max(0)) + i64::from(file.removed.max(0));
+            diff_weights.insert(path.clone(), weight);
             for chunk in &file.chunks {
                 // A pure deletion has no new-side lines; anchor its window on
                 // the old-side position so the removed code still gets
@@ -1032,9 +1145,7 @@ fn render_input(start: &ai::StreamBugBotRequest, budget_tokens: u64) -> Rendered
             let allowance = per_file.min(budget.remaining());
             let complete = append_diff_file(&mut input, &mut budget, file, allowance);
             stats.diff_included += 1;
-            if complete {
-                full_files.insert(normalize_path(&file.to));
-            } else {
+            if !complete {
                 stats.diff_truncated += 1;
             }
         }
@@ -1048,47 +1159,59 @@ fn render_input(start: &ai::StreamBugBotRequest, budget_tokens: u64) -> Rendered
     }
 
     if !start.context_files.is_empty() {
+        // Context files get their own share of the budget. The diff only
+        // carries hunk lines, so the untouched surroundings still matter even
+        // when the whole diff fits.
+        let context_limit = budget_tokens.saturating_mul(CONTEXT_BUDGET_PERCENT) / 100;
+        let context_start = budget.used;
         let mut candidates: Vec<ContextCandidate<'_>> = start
             .context_files
             .iter()
             .map(|block| {
                 let path = normalize_path(&block.relative_workspace_path);
                 let ranges = ranges_for(&diff_ranges, &path).cloned();
+                let weight = weight_for(&diff_weights, &path);
                 ContextCandidate {
                     block,
                     path,
                     ranges,
+                    weight,
                 }
             })
             .collect();
-        // Files the diff touches first: they are what a reviewer needs to
-        // judge the change. Stable sort keeps the client's order otherwise.
-        candidates.sort_by_key(|candidate| candidate.ranges.is_none());
+        // Files the diff touches first; within each group the largest change
+        // gets the budget first so a few big edits are not drowned out by many
+        // tiny ones.
+        candidates.sort_by(|a, b| {
+            a.ranges
+                .is_none()
+                .cmp(&b.ranges.is_none())
+                .then_with(|| b.weight.cmp(&a.weight))
+        });
         budget.push(&mut input, "Context files:\n");
         for candidate in candidates {
             let ContextCandidate {
                 block,
                 path,
                 ranges,
+                ..
             } = candidate;
             if path.is_empty() || skipped_path(&path) {
                 stats.context_dropped += 1;
                 continue;
             }
-            let relevant = ranges.is_some();
-            if !relevant && !is_source_path(&path) {
+            if ranges.is_none() && !is_source_path(&path) {
                 stats.context_dropped += 1;
                 continue;
             }
-            if full_files.iter().any(|known| path_matches(known, &path)) {
-                stats.context_deduplicated += 1;
-                continue;
-            }
-            if budget.remaining() < 256 {
+            let context_used = budget.used.saturating_sub(context_start);
+            if context_used >= context_limit || budget.remaining() < 256 {
                 stats.context_dropped += 1;
                 continue;
             }
-            let allowance = (budget_tokens / 12).max(2_000).min(budget.remaining());
+            let allowance = 4_000
+                .min(context_limit.saturating_sub(context_used))
+                .min(budget.remaining());
             append_context_file(&mut input, &mut budget, block, ranges.as_deref(), allowance);
             stats.context_included += 1;
         }
@@ -1301,6 +1424,17 @@ fn ranges_for<'a>(
         .iter()
         .find(|(known, _)| path_matches(known, path))
         .map(|(_, ranges)| ranges)
+}
+
+fn weight_for(weights: &HashMap<String, i64>, path: &str) -> i64 {
+    if let Some(weight) = weights.get(path) {
+        return *weight;
+    }
+    weights
+        .iter()
+        .find(|(known, _)| path_matches(known, path))
+        .map(|(_, weight)| *weight)
+        .unwrap_or(0)
 }
 
 fn parse_action(text: &str) -> Result<ActionOutput> {
@@ -1598,7 +1732,7 @@ mod tests {
     }
 
     #[test]
-    fn context_covered_by_a_full_diff_is_not_repeated() {
+    fn context_is_sliced_even_when_the_diff_is_complete() {
         let start = ai::StreamBugBotRequest {
             git_diff: Some(ai::GitDiff {
                 diffs: vec![ai::FileDiff {
@@ -1622,8 +1756,11 @@ mod tests {
             ..Default::default()
         };
         let rendered = render_input(&start, 100_000);
-        assert!(!rendered.text.contains("full file contents"));
-        assert_eq!(rendered.stats.context_deduplicated, 1);
+        // The diff only carries the hunk, so the context window is kept even
+        // though the whole diff fit.
+        assert!(rendered.text.contains("full file contents"));
+        assert!(rendered.text.contains("[lines 1-1 of 1]"));
+        assert_eq!(rendered.stats.context_included, 1);
     }
 
     #[test]
@@ -1639,7 +1776,7 @@ mod tests {
                     to: "b/src/lib.rs".into(),
                     chunks: vec![ai::file_diff::Chunk {
                         // Large enough that the diff itself is truncated, so
-                        // the context file is not deduplicated away.
+                        // the context slice is exercised independently.
                         content: format!("@@ -200 +200 @@\n{}\n", "x".repeat(120_000)),
                         new_start: 200,
                         new_lines: 1,
@@ -1658,7 +1795,7 @@ mod tests {
             ..Default::default()
         };
         let rendered = render_input(&start, 100_000);
-        assert!(rendered.text.contains("[lines 160-241 of 400]"));
+        assert!(rendered.text.contains("[lines 180-221 of 400]"));
         assert!(rendered.text.contains("line 200"));
         assert!(!rendered.text.contains("line 1\n"));
         assert!(!rendered.text.contains("line 400"));
@@ -1689,15 +1826,16 @@ mod tests {
 
     #[test]
     fn review_budget_is_window_aware() {
+        let standard = AgentReviewBudget::Standard;
         assert_eq!(
-            review_budget(Some(200_000), None),
+            review_budget(Some(200_000), None, standard),
             ReviewBudget {
-                input_tokens: STANDARD_INPUT_TOKENS,
+                input_tokens: AgentReviewBudget::Standard.input_ceiling(),
                 output_tokens: REVIEW_OUTPUT_TOKENS,
             }
         );
         assert_eq!(
-            review_budget(Some(128_000), None),
+            review_budget(Some(128_000), None, standard),
             ReviewBudget {
                 input_tokens: 76_800,
                 output_tokens: REVIEW_OUTPUT_TOKENS,
@@ -1706,10 +1844,30 @@ mod tests {
         // A small window shrinks the output and tool reservations instead of
         // leaving no room for the review input.
         assert_eq!(
-            review_budget(Some(32_000), Some(16_000)),
+            review_budget(Some(32_000), Some(16_000), standard),
             ReviewBudget {
                 input_tokens: 16_000,
                 output_tokens: 8_000,
+            }
+        );
+    }
+
+    #[test]
+    fn review_budget_honours_the_preset() {
+        // Economy caps the input well below the window.
+        assert_eq!(
+            review_budget(Some(1_000_000), None, AgentReviewBudget::Economy),
+            ReviewBudget {
+                input_tokens: AgentReviewBudget::Economy.input_ceiling(),
+                output_tokens: REVIEW_OUTPUT_TOKENS,
+            }
+        );
+        // Deep only reaches its ceiling when the window is large enough.
+        assert_eq!(
+            review_budget(None, None, AgentReviewBudget::Deep),
+            ReviewBudget {
+                input_tokens: 134_400,
+                output_tokens: REVIEW_OUTPUT_TOKENS,
             }
         );
     }
@@ -1745,7 +1903,7 @@ mod tests {
             ..Default::default()
         };
         let rendered = render_input(&start, 100_000);
-        assert!(rendered.text.contains("[lines 160-241 of 400]"));
+        assert!(rendered.text.contains("[lines 180-221 of 400]"));
     }
 
     #[test]
