@@ -3,7 +3,10 @@
 //! The client opens `StreamBugBotAgenticSSE` with a request id and then streams
 //! `StreamBugBotAgenticClientMessage` appends (start, exec results). Official
 //! mode forwards both to the Cursor upstream; this module handles the Magpie
-//! mode selected in the bridge console.
+//! mode selected in the bridge console with a small review loop: the model may
+//! ask for read-only repository context (read / grep / ls), the engine asks the
+//! client to execute it over the agent exec protocol, and the final round
+//! returns structured bug reports.
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -25,7 +28,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cursor::{
-        protocol::{connect, proto::aiserver::v1 as ai},
+        protocol::{
+            connect,
+            proto::aiserver::v1 as ai,
+            proto::agent::v1 as agent,
+        },
         services::bugbot::AgentReviewConfig,
         transport::TransportRegistry,
     },
@@ -46,14 +53,32 @@ const MAX_OUTPUT_CHARS: usize = 256 * 1024;
 
 const REVIEW_INSTRUCTIONS: &str = r#"You are a senior code reviewer. Review the provided git diff for real defects: correctness bugs, security issues, resource leaks, race conditions, broken error handling, and violations of the surrounding code's contracts.
 
+You work in rounds and reply with exactly one JSON object per round:
+- To inspect the repository (read-only): {"action":"tool","tool":"read|grep|ls","path":"relative/path","pattern":"regex","glob":"*.rs"}
+  Use it only when the diff and context files are not enough. Prefer read on files that appear in the diff.
+- To finish: {"action":"final","summary":"one sentence summary","issues":[{"title":"short title","description":"what is wrong and why it matters","severity":"high|medium|low","category":"correctness|security|performance|reliability|other","confidence":0.0,"file":"relative path","start_line":1,"end_line":1}]}
+
 Rules:
-- Only report issues you can point at in the diff or the provided context files.
+- Only report issues you can point at in the diff, the context files, or a tool result.
 - Do not report style preferences, naming, formatting, or speculative concerns.
 - Prefer a few high-confidence findings over many weak ones.
+- Use an empty issues array when you find nothing. Do not wrap the JSON in markdown fences."#;
 
-Return ONLY a JSON object, no markdown fences, matching:
-{"summary":"one sentence summary","issues":[{"title":"short title","description":"what is wrong and why it matters","severity":"high|medium|low","category":"correctness|security|performance|reliability|other","confidence":0.0,"file":"relative path","start_line":1,"end_line":1}]}
-Use an empty issues array when you find nothing."#;
+/// Rounds of model calls (tool requests plus the final answer) before the
+/// review stops with whatever it has.
+const MAX_REVIEW_ROUNDS: usize = 10;
+const DEFAULT_REVIEW_ROUNDS: usize = 5;
+/// How long the review waits for one tool result from the client. The client
+/// only sends heartbeats when it declines to run a tool, so a short window
+/// keeps a review from stalling for minutes.
+const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Tool output is fed back to the model; cap it so one huge file cannot
+/// overflow the next request.
+const MAX_TOOL_RESULT_CHARS: usize = 200_000;
+/// Budget for the review input. A full 933 KB review context (252 diff files
+/// plus 247 context files) reaches ~1.1M tokens and overflows the model, so
+/// the diff gets most of the budget and context files fill what is left.
+const MAX_INPUT_CHARS: usize = 600_000;
 
 #[derive(Clone)]
 pub struct BugbotRegistry {
@@ -193,6 +218,7 @@ fn session_stream(
                     request_id.clone(),
                     model_hash,
                     start,
+                    receiver,
                     frames,
                 );
                 let handle = tokio::spawn(run);
@@ -218,6 +244,7 @@ async fn run_review(
     request_id: String,
     model_hash: String,
     start: ai::StreamBugBotRequest,
+    mut receiver: mpsc::UnboundedReceiver<BugbotCommand>,
     frames: mpsc::UnboundedSender<Bytes>,
 ) {
     tracing::info!(
@@ -231,30 +258,308 @@ async fn run_review(
         status: Some(status(ai::bug_bot_status::Status::InProgress, "Reviewing changes...")),
         ..Default::default()
     }));
-    let result = call_model(provider, &model_hash, &request_id, &start).await;
-    let frame = match result {
-        Ok(review) => {
-            tracing::info!(
-                request_id = %request_id,
-                issues = review.reports.bug_reports.len(),
-                summary_chars = review.summary.len(),
-                "bugbot review finished"
-            );
-            response_frame(ai::StreamBugBotResponse {
-                bug_reports: Some(review.reports),
-                status: Some(status(ai::bug_bot_status::Status::Done, "Agent Review complete")),
-                summary: Some(review.summary),
-                num_turns: Some(1),
-                ..Default::default()
-            })
+    let input = render_input(&start);
+    let mut history = vec![user_message(&input)];
+    let requested = start
+        .iterations
+        .filter(|value| *value > 0)
+        .map(|value| value as usize)
+        .unwrap_or(DEFAULT_REVIEW_ROUNDS);
+    let deep = start.deep_review.unwrap_or(false);
+    let max_rounds = (if deep { requested.max(8) } else { requested }).min(MAX_REVIEW_ROUNDS);
+    let mut tools_unavailable = false;
+    for round in 0..max_rounds {
+        let output = match call_model_once(
+            provider.clone(),
+            &model_hash,
+            &request_id,
+            round,
+            history.clone(),
+        )
+        .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::warn!(request_id = %request_id, round, %error, "bugbot review failed");
+                let _ = frames.send(error_frame(&format!("Agent Review failed: {error}")));
+                let _ = frames.send(connect::encode_end_stream());
+                return;
+            }
+        };
+        let action = output.action.to_ascii_lowercase();
+        if action == "tool" && !output.tool.is_empty() && !tools_unavailable {
+            let tool = output.tool.to_ascii_lowercase();
+            // The official service hands out UUID exec ids; the client's tool
+            // executor may match on that shape when it echoes the result.
+            let exec_id = uuid::Uuid::new_v4().to_string();
+            let Some(exec) = exec_request(&tool, &exec_id, &output) else {
+                history.push(assistant_message(&format!(
+                    "Unknown tool '{}'. Use read, grep or ls.",
+                    output.tool
+                )));
+                continue;
+            };
+            tracing::info!(request_id = %request_id, round, tool, "bugbot tool requested");
+            if frames.send(exec_frame(round as u32 + 1, &exec_id, exec)).is_err() {
+                return;
+            }
+            let result = wait_exec(&mut receiver, &exec_id).await;
+            let missing = result == "[tool timed out]";
+            history.push(assistant_message(&tool_request_text(&output)));
+            history.push(user_message(&format!("Tool result:\n{result}")));
+            if missing {
+                // The client accepted the SSE stream but did not run the tool
+                // (only heartbeats came back). Ask for the final answer instead
+                // of spending another timeout on every round.
+                tools_unavailable = true;
+                history.push(user_message(
+                    "The client could not execute the tool. Do not request tools again; return the final JSON now using the diff, context files and any earlier tool results.",
+                ));
+            }
+            continue;
         }
-        Err(error) => {
-            tracing::warn!(request_id = %request_id, %error, "bugbot review failed");
-            error_frame(&format!("Agent Review failed: {error}"))
-        }
-    };
-    let _ = frames.send(frame);
+        // A tool request after the client refused tool execution means the
+        // model ignored the instruction; stop instead of looping without new
+        // information.
+        let review = if action == "tool" && !output.tool.is_empty() {
+            Review {
+                summary: "Agent Review finished without local tool execution: the client did not run read/grep/ls.".into(),
+                reports: ai::BugReports::default(),
+            }
+        } else {
+            final_review(output)
+        };
+        tracing::info!(
+            request_id = %request_id,
+            rounds = round + 1,
+            issues = review.reports.bug_reports.len(),
+            summary_chars = review.summary.len(),
+            tools_unavailable,
+            "bugbot review finished"
+        );
+        let _ = frames.send(response_frame(ai::StreamBugBotResponse {
+            bug_reports: Some(review.reports),
+            status: Some(status(ai::bug_bot_status::Status::Done, "Agent Review complete")),
+            summary: Some(review.summary),
+            num_turns: Some(round as i32 + 1),
+            ..Default::default()
+        }));
+        let _ = frames.send(connect::encode_end_stream());
+        return;
+    }
+    tracing::warn!(request_id = %request_id, "bugbot review reached the iteration limit");
+    let _ = frames.send(response_frame(ai::StreamBugBotResponse {
+        bug_reports: Some(ai::BugReports::default()),
+        status: Some(status(
+            ai::bug_bot_status::Status::Done,
+            "Agent Review stopped at the iteration limit",
+        )),
+        summary: Some("Review reached the iteration limit before a final answer.".into()),
+        ..Default::default()
+    }));
     let _ = frames.send(connect::encode_end_stream());
+}
+
+/// Waits for the next tool result. Only one tool runs at a time, so the next
+/// exec message belongs to the pending request even if the client echoes a
+/// different exec id.
+async fn wait_exec(receiver: &mut mpsc::UnboundedReceiver<BugbotCommand>, exec_id: &str) -> String {
+    let deadline = tokio::time::Instant::now() + EXEC_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(exec_id, "bugbot tool result timed out");
+            return "[tool timed out]".into();
+        }
+        match tokio::time::timeout(remaining, receiver.recv()).await {
+            Ok(Some(BugbotCommand::Client(message))) => {
+                if let Some(
+                    ai::stream_bug_bot_agentic_client_message::Message::ExecClientMessage(exec),
+                ) = message.message
+                {
+                    tracing::info!(
+                        requested = exec_id,
+                        echoed = %exec.exec_id,
+                        "bugbot tool result received"
+                    );
+                    return render_exec_result(&exec);
+                }
+            }
+            Ok(None) => return "[session closed]".into(),
+            Err(_) => return "[tool timed out]".into(),
+        }
+    }
+}
+
+fn exec_request(
+    tool: &str,
+    exec_id: &str,
+    output: &ActionOutput,
+) -> Option<agent::exec_server_message::Message> {
+    match tool {
+        "read" if !output.path.is_empty() => {
+            Some(agent::exec_server_message::Message::ReadArgs(agent::ReadArgs {
+                path: output.path.clone(),
+                tool_call_id: exec_id.into(),
+                offset: None,
+                limit: Some(2_000),
+                encoding_hint: None,
+            }))
+        }
+        "grep" if !output.pattern.is_empty() => {
+            Some(agent::exec_server_message::Message::GrepArgs(agent::GrepArgs {
+                pattern: output.pattern.clone(),
+                path: Some(output.path.clone()).filter(|path| !path.is_empty()),
+                glob: Some(output.glob.clone()).filter(|glob| !glob.is_empty()),
+                output_mode: Some("content".into()),
+                head_limit: Some(100),
+                tool_call_id: exec_id.into(),
+                ..Default::default()
+            }))
+        }
+        "ls" => Some(agent::exec_server_message::Message::LsArgs(agent::LsArgs {
+            path: if output.path.is_empty() {
+                ".".into()
+            } else {
+                output.path.clone()
+            },
+            ignore: Vec::new(),
+            tool_call_id: exec_id.into(),
+            ..Default::default()
+        })),
+        _ => None,
+    }
+}
+
+fn render_exec_result(message: &agent::ExecClientMessage) -> String {
+    let text = match message.message.as_ref() {
+        Some(agent::exec_client_message::Message::ReadResult(result)) => render_read(result),
+        Some(agent::exec_client_message::Message::GrepResult(result)) => render_grep(result),
+        Some(agent::exec_client_message::Message::LsResult(result)) => render_ls(result),
+        _ => "[unsupported tool result]".to_owned(),
+    };
+    if text.len() > MAX_TOOL_RESULT_CHARS {
+        let mut end = MAX_TOOL_RESULT_CHARS;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}[tool result truncated]", &text[..end])
+    } else {
+        text
+    }
+}
+
+fn render_read(result: &agent::ReadResult) -> String {
+    match result.result.as_ref() {
+        Some(agent::read_result::Result::Success(success)) => match success.output.as_ref() {
+            Some(agent::read_success::Output::Content(content)) => content.clone(),
+            Some(agent::read_success::Output::Data(data)) => {
+                format!("[binary file: {} bytes]", data.len())
+            }
+            None if success.output_blob_id.is_some() => {
+                "[file content is delivered as a blob and cannot be inlined]".into()
+            }
+            None => String::new(),
+        },
+        Some(agent::read_result::Result::Error(error)) => format!("read error: {}", error.error),
+        Some(agent::read_result::Result::Rejected(rejected)) => {
+            format!("read rejected: {}", rejected.reason)
+        }
+        Some(agent::read_result::Result::FileNotFound(missing)) => {
+            format!("file not found: {}", missing.path)
+        }
+        Some(agent::read_result::Result::PermissionDenied(denied)) => {
+            format!("permission denied: {}", denied.path)
+        }
+        Some(agent::read_result::Result::InvalidFile(invalid)) => {
+            format!("invalid file: {} ({})", invalid.path, invalid.reason)
+        }
+        None => "[empty read result]".into(),
+    }
+}
+
+fn render_grep(result: &agent::GrepResult) -> String {
+    let success = match result.result.as_ref() {
+        Some(agent::grep_result::Result::Success(success)) => success,
+        Some(agent::grep_result::Result::Error(error)) => {
+            return format!("grep error: {}", error.error)
+        }
+        None => return "[empty grep result]".into(),
+    };
+    let mut text = String::new();
+    for (path, result) in &success.workspace_results {
+        match result.result.as_ref() {
+            Some(agent::grep_union_result::Result::Content(content)) => {
+                for file in &content.matches {
+                    for matched in &file.matches {
+                        text.push_str(&format!(
+                            "{}:{}: {}\n",
+                            file.file, matched.line_number, matched.content
+                        ));
+                    }
+                }
+            }
+            Some(agent::grep_union_result::Result::Files(files)) => {
+                for file in &files.files {
+                    text.push_str(&format!("{file}\n"));
+                }
+            }
+            Some(agent::grep_union_result::Result::Count(counts)) => {
+                for count in &counts.counts {
+                    text.push_str(&format!("{}:{}\n", count.file, count.count));
+                }
+            }
+            None => {
+                text.push_str(&format!("{path}: [empty]\n"));
+            }
+        }
+    }
+    if success
+        .workspace_results
+        .values()
+        .any(|result| matches!(result.result, Some(agent::grep_union_result::Result::Count(_))))
+    {
+        return text;
+    }
+    if text.is_empty() {
+        "no matches".into()
+    } else {
+        text
+    }
+}
+
+fn render_ls(result: &agent::LsResult) -> String {
+    let root = match result.result.as_ref() {
+        Some(agent::ls_result::Result::Success(success)) => success.directory_tree_root.as_ref(),
+        Some(agent::ls_result::Result::Timeout(timeout)) => timeout.directory_tree_root.as_ref(),
+        Some(agent::ls_result::Result::Error(error)) => {
+            return format!("ls error: {}", error.error)
+        }
+        Some(agent::ls_result::Result::Rejected(rejected)) => {
+            return format!("ls rejected: {}", rejected.reason)
+        }
+        None => None,
+    };
+    let Some(root) = root else {
+        return "[empty ls result]".into();
+    };
+    let mut text = String::new();
+    render_tree(root, 0, &mut text);
+    text
+}
+
+fn render_tree(node: &agent::LsDirectoryTreeNode, depth: usize, text: &mut String) {
+    if depth > 4 || text.len() > MAX_TOOL_RESULT_CHARS {
+        return;
+    }
+    let indent = "  ".repeat(depth);
+    text.push_str(&format!("{indent}{}/\n", node.abs_path));
+    for file in &node.children_files {
+        text.push_str(&format!("{indent}  {}\n", file.name));
+    }
+    for child in &node.children_dirs {
+        render_tree(child, depth + 1, text);
+    }
 }
 
 struct Review {
@@ -262,30 +567,64 @@ struct Review {
     reports: ai::BugReports,
 }
 
-async fn call_model(
+#[derive(Deserialize, Default)]
+struct ActionOutput {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    pattern: String,
+    #[serde(default)]
+    glob: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    issues: Vec<ReviewIssue>,
+}
+
+#[derive(Deserialize)]
+struct ReviewIssue {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    confidence: f32,
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    start_line: i32,
+    #[serde(default)]
+    end_line: i32,
+}
+
+async fn call_model_once(
     provider: Arc<dyn Provider>,
     model_hash: &str,
     request_id: &str,
-    start: &ai::StreamBugBotRequest,
-) -> Result<Review> {
-    let input = render_input(start);
+    round: usize,
+    history: Vec<ProjectedMessage>,
+) -> Result<ActionOutput> {
     let request = ModelRequest {
         prompt: PromptSpec {
             instructions: REVIEW_INSTRUCTIONS.to_owned(),
             tools: Vec::new(),
         },
         model: ModelSpec::new(model_hash.to_owned()),
-        history: vec![ProjectedMessage {
-            message_id: format!("bugbot:{request_id}:diff"),
-            role: Role::User,
-            content: ProjectedContent::Parts(vec![ContentPart::Text { text: input }]),
-        }],
+        history,
     };
     let invocation = ModelInvocation {
-        call_id: format!("bugbot:{request_id}"),
+        call_id: format!("bugbot:{request_id}:{round}"),
         run_id: format!("bugbot-{request_id}"),
         conversation_id: format!("bugbot-{request_id}"),
-        provider_call_index: 0,
+        provider_call_index: round as u64,
         request,
     };
     let mut stream = provider.stream(invocation, CancellationToken::new());
@@ -304,14 +643,39 @@ async fn call_model(
             _ => {}
         }
     }
-    parse_review(&text)
+    parse_action(&text)
+}
+
+fn user_message(text: &str) -> ProjectedMessage {
+    ProjectedMessage {
+        message_id: format!("bugbot:{}", text.len() as u64),
+        role: Role::User,
+        content: ProjectedContent::Parts(vec![ContentPart::Text {
+            text: text.to_owned(),
+        }]),
+    }
+}
+
+fn assistant_message(text: &str) -> ProjectedMessage {
+    ProjectedMessage {
+        message_id: format!("bugbot-assistant:{}", text.len() as u64),
+        role: Role::Assistant,
+        content: ProjectedContent::Parts(vec![ContentPart::Text {
+            text: text.to_owned(),
+        }]),
+    }
+}
+
+fn tool_request_text(output: &ActionOutput) -> String {
+    format!(
+        "{{\"action\":\"tool\",\"tool\":\"{}\",\"path\":\"{}\",\"pattern\":\"{}\",\"glob\":\"{}\"}}",
+        output.tool, output.path, output.pattern, output.glob
+    )
 }
 
 /// Budget for the review input. A full 933 KB review context (252 diff files
 /// plus 247 context files) reaches ~1.1M tokens and overflows the model, so
 /// the diff gets most of the budget and context files fill what is left.
-const MAX_INPUT_CHARS: usize = 600_000;
-
 fn render_input(start: &ai::StreamBugBotRequest) -> String {
     let mut input = String::new();
     if let Some(guidelines) = start
@@ -363,7 +727,9 @@ fn render_input(start: &ai::StreamBugBotRequest) -> String {
             .unwrap_or_default();
         let mut files: Vec<&ai::CodeBlock> = Vec::with_capacity(start.context_files.len());
         for file in &start.context_files {
-            if referenced.iter().any(|path| path.ends_with(&file.relative_workspace_path))
+            if referenced
+                .iter()
+                .any(|path| path.ends_with(&file.relative_workspace_path))
             {
                 files.push(file);
             }
@@ -411,40 +777,70 @@ fn push_limited(input: &mut String, text: &str, remaining: usize) {
     input.push_str(&text[..end]);
 }
 
-#[derive(Deserialize)]
-struct ReviewOutput {
-    #[serde(default)]
-    summary: String,
-    #[serde(default)]
-    issues: Vec<ReviewIssue>,
-}
-
-#[derive(Deserialize)]
-struct ReviewIssue {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    severity: String,
-    #[serde(default)]
-    category: String,
-    #[serde(default)]
-    confidence: f32,
-    #[serde(default)]
-    file: String,
-    #[serde(default)]
-    start_line: i32,
-    #[serde(default)]
-    end_line: i32,
-}
-
-fn parse_review(text: &str) -> Result<Review> {
-    let json = extract_json(text).ok_or_else(|| {
+fn parse_action(text: &str) -> Result<ActionOutput> {
+    // Models sometimes emit an explanation plus one or more JSON objects (or a
+    // fenced block with trailing prose). Parse every balanced top-level object
+    // and keep the first one that actually carries an action or a result.
+    let mut fallback = None;
+    for candidate in json_objects(text) {
+        let Ok(output) = serde_json::from_str::<ActionOutput>(candidate) else {
+            continue;
+        };
+        if !output.action.is_empty()
+            || !output.issues.is_empty()
+            || !output.summary.is_empty()
+        {
+            return Ok(output);
+        }
+        fallback.get_or_insert(output);
+    }
+    fallback.ok_or_else(|| {
         crate::Error::Provider("Agent Review model returned no JSON object".into())
-    })?;
-    let output: ReviewOutput = serde_json::from_str(json)
-        .map_err(|error| crate::Error::Provider(format!("Agent Review JSON: {error}")))?;
+    })
+}
+
+/// Returns every balanced top-level `{...}` object in `text`, respecting
+/// string literals and escapes.
+fn json_objects(text: &str) -> Vec<&str> {
+    let mut objects = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(begin) = start.take() {
+                        objects.push(&text[begin..=index]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    objects
+}
+
+fn final_review(output: ActionOutput) -> Review {
     let reports = output
         .issues
         .into_iter()
@@ -470,31 +866,12 @@ fn parse_review(text: &str) -> Result<Review> {
             ..Default::default()
         })
         .collect();
-    Ok(Review {
+    Review {
         summary: output.summary,
         reports: ai::BugReports {
             bug_reports: reports,
         },
-    })
-}
-
-/// Accepts plain JSON, fenced JSON and text with a JSON object embedded: local
-/// models are less disciplined about "only JSON" than the official ones.
-fn extract_json(text: &str) -> Option<&str> {
-    let trimmed = text.trim();
-    if let Some(stripped) = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-    {
-        let end = stripped.rfind("```")?;
-        let candidate = stripped[..end].trim();
-        if candidate.starts_with('{') {
-            return Some(candidate);
-        }
     }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    (start <= end).then(|| trimmed[start..=end].trim())
 }
 
 fn status(status: ai::bug_bot_status::Status, message: &str) -> ai::BugBotStatus {
@@ -514,6 +891,22 @@ fn response_frame(response: ai::StreamBugBotResponse) -> Bytes {
     connect::encode_message(&message).unwrap_or_else(|_| connect::encode_end_stream())
 }
 
+fn exec_frame(id: u32, exec_id: &str, message: agent::exec_server_message::Message) -> Bytes {
+    let message = ai::StreamBugBotAgenticServerMessage {
+        message: Some(
+            ai::stream_bug_bot_agentic_server_message::Message::ExecServerMessage(
+                agent::ExecServerMessage {
+                    id,
+                    exec_id: exec_id.to_owned(),
+                    message: Some(message),
+                    ..Default::default()
+                },
+            ),
+        ),
+    };
+    connect::encode_message(&message).unwrap_or_else(|_| connect::encode_end_stream())
+}
+
 fn error_frame(message: &str) -> Bytes {
     response_frame(ai::StreamBugBotResponse {
         status: Some(status(ai::bug_bot_status::Status::Error, message)),
@@ -524,6 +917,10 @@ fn error_frame(message: &str) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_review(text: &str) -> Result<Review> {
+        parse_action(text).map(final_review)
+    }
 
     #[test]
     fn parses_plain_json() {
@@ -548,7 +945,34 @@ mod tests {
 
     #[test]
     fn rejects_text_without_json() {
-        assert!(parse_review("no issues found").is_err());
+        assert!(parse_action("no issues found").is_err());
+    }
+
+    #[test]
+    fn parses_tool_action() {
+        let output = parse_action(
+            r#"{"action":"tool","tool":"read","path":"src/main.rs"}"#,
+        )
+        .unwrap();
+        assert_eq!(output.action, "tool");
+        assert_eq!(output.tool, "read");
+        assert_eq!(output.path, "src/main.rs");
+    }
+
+    #[test]
+    fn takes_the_first_meaningful_object_from_multiple() {
+        let output = parse_action(
+            "I will inspect the file.\n{\"action\":\"tool\",\"tool\":\"read\",\"path\":\"a.rs\"}\nThen I will finish.",
+        )
+        .unwrap();
+        assert_eq!(output.action, "tool");
+        assert_eq!(output.path, "a.rs");
+    }
+
+    #[test]
+    fn braces_inside_strings_do_not_split_objects() {
+        let objects = json_objects(r#"{"summary":"use {x}","issues":[]}"#);
+        assert_eq!(objects, vec![r#"{"summary":"use {x}","issues":[]}"#]);
     }
 
     #[test]
@@ -579,7 +1003,8 @@ mod tests {
     }
 
     #[test]
-    fn renders_diff_and_context() {        let start = ai::StreamBugBotRequest {
+    fn renders_diff_and_context() {
+        let start = ai::StreamBugBotRequest {
             git_diff: Some(ai::GitDiff {
                 diffs: vec![ai::FileDiff {
                     from: "a.rs".into(),

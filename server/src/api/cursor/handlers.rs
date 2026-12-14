@@ -292,9 +292,52 @@ async fn bidi_handler(
                     if let Ok(message) =
                         ai::StreamBugBotAgenticClientMessage::decode(payload.as_slice())
                     {
+                        let kind = match message.message.as_ref() {
+                            Some(
+                                ai::stream_bug_bot_agentic_client_message::Message::Start(_),
+                            ) => "start",
+                            Some(
+                                ai::stream_bug_bot_agentic_client_message::Message::ExecClientMessage(
+                                    _,
+                                ),
+                            ) => "exec",
+                            Some(
+                                ai::stream_bug_bot_agentic_client_message::Message::ExecClientControlMessage(
+                                    control,
+                                ),
+                            ) => match control.message.as_ref() {
+                                Some(
+                                    agent::exec_client_control_message::Message::Heartbeat(
+                                        heartbeat,
+                                    ),
+                                ) => {
+                                    tracing::info!(
+                                        request_id,
+                                        id = heartbeat.id,
+                                        "bugbot exec heartbeat"
+                                    );
+                                    "exec_heartbeat"
+                                }
+                                Some(agent::exec_client_control_message::Message::Throw(error)) => {
+                                    tracing::warn!(
+                                        request_id,
+                                        error = %error.error,
+                                        code = error.error_code.as_deref().unwrap_or(""),
+                                        "bugbot exec threw"
+                                    );
+                                    "exec_throw"
+                                }
+                                Some(
+                                    agent::exec_client_control_message::Message::StreamClose(_),
+                                ) => "exec_close",
+                                None => "exec_control_empty",
+                            },
+                            None => "empty",
+                        };
                         if bugbot.deliver(request_id, message) {
                             tracing::info!(
                                 request_id,
+                                kind,
                                 "bidi append routed to local Agent Review session"
                             );
                             return Ok(accepted_response());
