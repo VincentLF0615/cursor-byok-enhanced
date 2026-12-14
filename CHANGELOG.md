@@ -3,6 +3,16 @@
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
+## 0.2.28 — 2026-12-14
+
+- **优化（Agent Review 上下文占用，issue #26 后续）**：用户反馈单次 review 占用 169K/200K token、缓存命中 0%。根因是输入预算写死 `600K` 字符且不感知模型窗口，每次必然吃满。现在改为 token 预算：默认 100K，按「模型窗口 − 输出预留 − 工具预留」收敛；小窗口同步缩小预留，避免算出 0 预算后提交空 review；发送给 provider 的 `max_tokens` 与预算使用同一个输出预留，保证 input + output 不超窗。
+- **裁剪**：diff 按改动行数降序填充，并为被引用的 context 预留 25% 预算；跳过 lock 文件、生成代码（`.min.js` / `.map` / `.pb.go` / `*.generated.*`）、vendored 与构建目录（含仓库根目录）；context 文件同样先过过滤，未被 diff 引用且非源码的直接丢弃；diff 已完整包含的 context 不再重复（相对路径精确匹配，避免根 `Cargo.toml` 与 `server/Cargo.toml` 互吞）；被引用文件按 diff hunk 行号 ±40 行切片，纯删除 hunk 用旧行号锚点，替代原先的头部字节硬切。
+- **缓存**：Anthropic 请求同时给首条 user（稳定的 review 前缀）和最新 user 打 `cache_control`；此前每轮只标记最新消息，首轮的大前缀无法在第二轮命中缓存。断点总数仍不超过 Anthropic 上限 4 个。
+- **工具降级**：客户端拒绝执行 read/grep/ls 后按 1 小时记忆，后续 review 首轮直接要求最终结论，省一次 15 秒超时与一轮全量请求；同时保留一次纠正机会，避免模型不配合时直接返回空报告。单个工具结果上限 200K→24K 字符，整轮累计 48K 字符，防止多轮工具结果叠加超窗。
+- **可观测性**：新增 `bugbot review input rendered` 日志（估算 token、diff/context 的保留/过滤/截断/去重数量），便于按真实仓库校准预算。
+- **测试**：新增预算窗口、lock/生成文件过滤、context 去重与窗口切片、纯删除锚点、路径边界、工具结果上限等用例；`cargo test -p cursor-server` 200 通过，严格 clippy 无警告。
+- 版本号升至 0.2.28。
+
 ## 0.2.27 — 2026-12-14
 
 - **修复（Read 图片工具卡片裂图，issue #28）**：Agent 通过 `Read` 读取本地图片/截图后，模型能看到图，但 Cursor 聊天窗口的工具卡片显示裂图。根因是 `ConversationOutput::forward_completion` 只把图片写入本地 `bridge.db`，随后把工具结果改写成引用式 `DataBlobId`，却从未通过 `SetBlobArgs` 把该 Blob 同步给 Cursor；客户端渲染时查不到 Blob，重试后回退 `mg-media://` fetch，触发 CSP/CORS 拦截，最终显示裂图。现在先经 `BlobSynchronizer::persist` 同步图片 Blob，再改写为 `DataBlobId`；同步失败时保留内联图片字节，让「裂图」降级为旧的内联渲染，而不是整轮 Run 失败。

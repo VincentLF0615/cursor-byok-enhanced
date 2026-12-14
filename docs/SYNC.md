@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.27`，发布标签 `engine-0.2.27`
+- 当前引擎版本：`0.2.28`，发布标签 `engine-0.2.28`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.27 -m "cursor-byok-enhanced engine 0.2.27"
+git tag -a engine-0.2.28 -m "cursor-byok-enhanced engine 0.2.28"
 git push origin main
-git push origin engine-0.2.27
+git push origin engine-0.2.28
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.27
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.27 --depth 1 \
+git clone --branch engine-0.2.28 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.28` | `0.2.75` | Agent Review 输入改为模型窗口感知的 token 预算，过滤/排序/窗口切片上下文，修复 Anthropic 首轮前缀缓存断点（issue #26 后续） |
 | `0.2.27` | `0.2.74` | Read 图片 Blob 经 `SetBlobArgs` 同步给客户端，修复工具卡片裂图（issue #28） |
 | `0.2.26` | `0.2.72` | Agent Review 支持 Magpie 模型（控制台选择、本地 review、多轮工具协议；客户端不执行本地工具时降级为直接结论） |
 | `0.2.25` | `0.2.71` | Agent Review（bugbot）上行 `BidiAppend` 回退转发上游，修复无限 Reviewing（issue #26） |

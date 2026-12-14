@@ -7,7 +7,12 @@
 //! ask for read-only repository context (read / grep / ls), the engine asks the
 //! client to execute it over the agent exec protocol, and the final round
 //! returns structured bug reports.
-use std::{collections::HashMap, convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::{to_bytes, Body},
@@ -28,8 +33,8 @@ use crate::{
         transport::TransportRegistry,
     },
     model::{
-        ContentPart, ModelInvocation, ModelRequest, ModelSpec, ProjectedContent, ProjectedMessage,
-        PromptSpec, Role,
+        estimate_text_tokens, ContentPart, ModelInvocation, ModelRequest, ModelSpec,
+        ProjectedContent, ProjectedMessage, PromptSpec, Role,
     },
     provider::{ModelEvent, Provider},
     Result,
@@ -63,18 +68,80 @@ const DEFAULT_REVIEW_ROUNDS: usize = 5;
 /// only sends heartbeats when it declines to run a tool, so a short window
 /// keeps a review from stalling for minutes.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
-/// Tool output is fed back to the model; cap it so one huge file cannot
-/// overflow the next request.
-const MAX_TOOL_RESULT_CHARS: usize = 200_000;
-/// Budget for the review input. A full 933 KB review context (252 diff files
-/// plus 247 context files) reaches ~1.1M tokens and overflows the model, so
-/// the diff gets most of the budget and context files fill what is left.
-const MAX_INPUT_CHARS: usize = 600_000;
+/// Tool output is fed back to the model; cap one result and the total across
+/// the review so tool rounds cannot overflow the window on their own.
+const MAX_TOOL_RESULT_CHARS: usize = 24_000;
+const TOTAL_TOOL_RESULT_CHARS: usize = 48_000;
+/// Standard review input budget. A full review context can reach ~1.1M
+/// tokens, which overflows every Magpie model, so the engine fills a bounded
+/// slice: the diff first, then context files that the diff references.
+/// The budget is measured with the shared token estimator and further capped
+/// by the selected model's context window.
+const STANDARD_INPUT_TOKENS: u64 = 100_000;
+/// Output reserved for the final review answer. It is also the `max_tokens`
+/// sent to the provider, so input + output stays inside the window.
+const REVIEW_OUTPUT_TOKENS: u64 = 16_000;
+/// Room kept for tool results across the review rounds.
+const TOOL_RESULT_RESERVE_TOKENS: u64 = 16_000;
+/// Files a reviewer never needs in full: lock files, generated sources,
+/// vendored code and build output.
+const SKIPPED_FILE_NAMES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lockb",
+    "cargo.lock",
+    "go.sum",
+    "poetry.lock",
+    "composer.lock",
+    "gemfile.lock",
+];
+const SKIPPED_FILE_SUFFIXES: &[&str] = &[
+    ".min.js",
+    ".min.css",
+    ".map",
+    ".snap",
+    ".pb.go",
+    ".lock",
+    ".generated.ts",
+    ".generated.rs",
+];
+const SKIPPED_DIRS: &[&str] = &[
+    "/dist/",
+    "/build/",
+    "/vendor/",
+    "/node_modules/",
+    "/target/",
+    "/coverage/",
+    "/__snapshots__/",
+    "/.next/",
+];
+/// Source extensions worth keeping when the client attached a file the diff
+/// does not mention.
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "py", "java", "kt", "kts", "swift", "c",
+    "cc", "cpp", "h", "hpp", "cs", "rb", "php", "scala", "sh", "zsh", "bash", "sql", "proto",
+    "toml", "yaml", "yml", "json", "md", "html", "css", "scss", "vue", "svelte", "dart", "ex",
+    "exs", "erl", "hs", "lua", "r", "jl", "clj", "elm", "zig", "nim",
+];
+/// How long the engine remembers that the connected client does not execute
+/// read/grep/ls. The client only sends heartbeats for exec requests, so every
+/// review would otherwise spend one timeout round rediscovering that.
+const TOOL_UNAVAILABLE_TTL: Duration = Duration::from_secs(3_600);
+/// Lines kept around a diff hunk when a context file is sliced, and the line
+/// window used for files attached without any diff hunk.
+const CONTEXT_WINDOW_LINES: i32 = 40;
+const CONTEXT_HEAD_LINES: usize = 200;
+const UNREFERENCED_CONTEXT_HEAD_LINES: usize = 120;
+const TOOL_UNAVAILABLE_HINT: &str = "The client could not execute the tool. Do not request tools again; return the final JSON now using the diff, context files and any earlier tool results.";
 
 #[derive(Clone)]
 pub struct BugbotRegistry {
     config: AgentReviewConfig,
     sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<BugbotCommand>>>>,
+    /// Last time a review proved that the client does not execute local tools.
+    tools_unavailable_at: Arc<Mutex<Option<Instant>>>,
 }
 
 enum BugbotCommand {
@@ -86,11 +153,24 @@ impl BugbotRegistry {
         Self {
             config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            tools_unavailable_at: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn local(&self) -> bool {
         self.config.local()
+    }
+
+    /// Whether a recent review showed that the client declines tool execution.
+    /// The flag expires so a client upgrade is picked up without a restart.
+    fn tools_unavailable(&self) -> bool {
+        self.tools_unavailable_at
+            .lock()
+            .is_some_and(|at| at.elapsed() < TOOL_UNAVAILABLE_TTL)
+    }
+
+    fn note_tools_unavailable(&self) {
+        *self.tools_unavailable_at.lock() = Some(Instant::now());
     }
 
     /// Whether the append belongs to a locally served bugbot session. Official
@@ -139,21 +219,24 @@ pub async fn sse_handler(
     let receiver = bugbot.subscribe(&request_id.request_id);
     // The provider routes by model hash; the console names the review model by
     // its Magpie catalogue id, so resolve it before the session starts.
-    let model_hash = registry
+    let model = registry
         .store()
         .model_by_id(bugbot.config.model.trim())
         .await?
-        .map(|model| model.model_hash)
         .ok_or_else(|| {
             crate::Error::Provider(format!(
                 "unknown Agent Review model: {}",
                 bugbot.config.model
             ))
         })?;
+    let budget = review_budget(model.context_window_tokens, model.max_output_tokens());
+    let model_hash = model.model_hash;
     tracing::info!(
         request_id = %request_id.request_id,
         model = bugbot.config.model,
         model_hash = %model_hash,
+        input_budget_tokens = budget.input_tokens,
+        output_tokens = budget.output_tokens,
         "bugbot SSE session opened"
     );
     let stream = session_stream(
@@ -161,6 +244,7 @@ pub async fn sse_handler(
         registry.provider(),
         request_id.request_id,
         model_hash,
+        budget,
         receiver,
     );
     let mut response = Response::new(Body::from_stream(stream));
@@ -183,6 +267,7 @@ fn session_stream(
     provider: Arc<dyn Provider>,
     request_id: String,
     model_hash: String,
+    budget: ReviewBudget,
     mut receiver: mpsc::UnboundedReceiver<BugbotCommand>,
 ) -> impl tokio_stream::Stream<Item = std::result::Result<Bytes, Infallible>> {
     let config = bugbot.config.clone();
@@ -203,15 +288,17 @@ fn session_stream(
         match start {
             Ok(Some(start)) => {
                 let (frames, mut output) = mpsc::unbounded_channel::<Bytes>();
-                let run = run_review(
+                let run = run_review(ReviewJob {
                     provider,
                     config,
-                    request_id.clone(),
+                    request_id: request_id.clone(),
                     model_hash,
+                    budget,
                     start,
                     receiver,
                     frames,
-                );
+                    bugbot: bugbot.clone(),
+                });
                 let handle = tokio::spawn(run);
                 while let Some(frame) = output.recv().await {
                     yield Ok::<Bytes, Infallible>(frame);
@@ -229,20 +316,25 @@ fn session_stream(
     }
 }
 
-async fn run_review(
-    provider: Arc<dyn Provider>,
-    config: AgentReviewConfig,
-    request_id: String,
-    model_hash: String,
-    start: ai::StreamBugBotRequest,
-    mut receiver: mpsc::UnboundedReceiver<BugbotCommand>,
-    frames: mpsc::UnboundedSender<Bytes>,
-) {
+async fn run_review(job: ReviewJob) {
+    let ReviewJob {
+        provider,
+        config,
+        request_id,
+        model_hash,
+        budget,
+        start,
+        mut receiver,
+        frames,
+        bugbot,
+    } = job;
     tracing::info!(
         request_id = %request_id,
         model = %config.model,
         diff_files = start.git_diff.as_ref().map(|diff| diff.diffs.len()).unwrap_or(0),
         context_files = start.context_files.len(),
+        input_budget_tokens = budget.input_tokens,
+        output_tokens = budget.output_tokens,
         "bugbot review started"
     );
     let _ = frames.send(response_frame(ai::StreamBugBotResponse {
@@ -252,8 +344,20 @@ async fn run_review(
         )),
         ..Default::default()
     }));
-    let input = render_input(&start);
-    let mut history = vec![user_message(&input)];
+    let rendered = render_input(&start, budget.input_tokens);
+    tracing::info!(
+        request_id = %request_id,
+        estimated_tokens = rendered.stats.estimated_tokens,
+        diff_files = rendered.stats.diff_files,
+        diff_included = rendered.stats.diff_included,
+        diff_filtered = rendered.stats.diff_filtered,
+        diff_truncated = rendered.stats.diff_truncated,
+        context_included = rendered.stats.context_included,
+        context_dropped = rendered.stats.context_dropped,
+        context_deduplicated = rendered.stats.context_deduplicated,
+        "bugbot review input rendered"
+    );
+    let mut history = vec![user_message(&rendered.text)];
     let requested = start
         .iterations
         .filter(|value| *value > 0)
@@ -261,13 +365,22 @@ async fn run_review(
         .unwrap_or(DEFAULT_REVIEW_ROUNDS);
     let deep = start.deep_review.unwrap_or(false);
     let max_rounds = (if deep { requested.max(8) } else { requested }).min(MAX_REVIEW_ROUNDS);
-    let mut tools_unavailable = false;
+    let mut tools_unavailable = bugbot.tools_unavailable();
+    // The first prompt already carries the hint when the refusal is
+    // remembered, but the model still gets one explicit correction round: an
+    // immediate empty report would be indistinguishable from a clean review.
+    let mut final_requested = false;
+    let mut tool_result_chars = 0usize;
+    if tools_unavailable {
+        history.push(user_message(TOOL_UNAVAILABLE_HINT));
+    }
     for round in 0..max_rounds {
         let output = match call_model_once(
             provider.clone(),
             &model_hash,
             &request_id,
             round,
+            budget.output_tokens,
             history.clone(),
         )
         .await
@@ -281,39 +394,58 @@ async fn run_review(
             }
         };
         let action = output.action.to_ascii_lowercase();
-        if action == "tool" && !output.tool.is_empty() && !tools_unavailable {
-            let tool = output.tool.to_ascii_lowercase();
-            // The official service hands out UUID exec ids; the client's tool
-            // executor may match on that shape when it echoes the result.
-            let exec_id = uuid::Uuid::new_v4().to_string();
-            let Some(exec) = exec_request(&tool, &exec_id, &output) else {
-                history.push(assistant_message(&format!(
-                    "Unknown tool '{}'. Use read, grep or ls.",
-                    output.tool
-                )));
+        if action == "tool" && !output.tool.is_empty() {
+            if !tools_unavailable {
+                let tool = output.tool.to_ascii_lowercase();
+                // The official service hands out UUID exec ids; the client's
+                // tool executor may match on that shape when it echoes the
+                // result.
+                let exec_id = uuid::Uuid::new_v4().to_string();
+                let Some(exec) = exec_request(&tool, &exec_id, &output) else {
+                    history.push(assistant_message(&format!(
+                        "Unknown tool '{}'. Use read, grep or ls.",
+                        output.tool
+                    )));
+                    continue;
+                };
+                tracing::info!(request_id = %request_id, round, tool, "bugbot tool requested");
+                if frames
+                    .send(exec_frame(round as u32 + 1, &exec_id, exec))
+                    .is_err()
+                {
+                    return;
+                }
+                let result = wait_exec(&mut receiver, &exec_id).await;
+                // Tool results accumulate across rounds; keep the total bounded
+                // so a chatty client cannot overflow the window on its own.
+                let result = limit_tool_result(
+                    &result,
+                    TOTAL_TOOL_RESULT_CHARS.saturating_sub(tool_result_chars),
+                );
+                tool_result_chars = tool_result_chars.saturating_add(result.len());
+                let missing = result == "[tool timed out]";
+                history.push(assistant_message(&tool_request_text(&output)));
+                history.push(user_message(&format!("Tool result:\n{result}")));
+                if missing {
+                    // The client accepted the SSE stream but did not run the
+                    // tool (only heartbeats came back). Ask for the final
+                    // answer instead of spending another timeout on every
+                    // round, and remember it for the next reviews.
+                    tools_unavailable = true;
+                    final_requested = true;
+                    bugbot.note_tools_unavailable();
+                    history.push(user_message(TOOL_UNAVAILABLE_HINT));
+                }
                 continue;
-            };
-            tracing::info!(request_id = %request_id, round, tool, "bugbot tool requested");
-            if frames
-                .send(exec_frame(round as u32 + 1, &exec_id, exec))
-                .is_err()
-            {
-                return;
             }
-            let result = wait_exec(&mut receiver, &exec_id).await;
-            let missing = result == "[tool timed out]";
-            history.push(assistant_message(&tool_request_text(&output)));
-            history.push(user_message(&format!("Tool result:\n{result}")));
-            if missing {
-                // The client accepted the SSE stream but did not run the tool
-                // (only heartbeats came back). Ask for the final answer instead
-                // of spending another timeout on every round.
-                tools_unavailable = true;
-                history.push(user_message(
-                    "The client could not execute the tool. Do not request tools again; return the final JSON now using the diff, context files and any earlier tool results.",
-                ));
+            if !final_requested {
+                // The client is known to decline tools but this session has
+                // not asked for a final answer yet; do it once.
+                history.push(assistant_message(&tool_request_text(&output)));
+                history.push(user_message(TOOL_UNAVAILABLE_HINT));
+                final_requested = true;
+                continue;
             }
-            continue;
         }
         // A tool request after the client refused tool execution means the
         // model ignored the instruction; stop instead of looping without new
@@ -447,6 +579,22 @@ fn render_exec_result(message: &agent::ExecClientMessage) -> String {
     } else {
         text
     }
+}
+
+/// Caps a tool result so the accumulated tool output of a review stays inside
+/// its reserve. Keeps UTF-8 boundaries intact.
+fn limit_tool_result(text: &str, remaining: usize) -> String {
+    if remaining == 0 {
+        return "[tool result budget exhausted]".into();
+    }
+    if text.len() <= remaining {
+        return text.to_owned();
+    }
+    let mut end = remaining;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}[tool result truncated]", &text[..end])
 }
 
 fn render_read(result: &agent::ReadResult) -> String {
@@ -611,6 +759,7 @@ async fn call_model_once(
     model_hash: &str,
     request_id: &str,
     round: usize,
+    output_tokens: u64,
     history: Vec<ProjectedMessage>,
 ) -> Result<ActionOutput> {
     let request = ModelRequest {
@@ -618,7 +767,14 @@ async fn call_model_once(
             instructions: REVIEW_INSTRUCTIONS.to_owned(),
             tools: Vec::new(),
         },
-        model: ModelSpec::new(model_hash.to_owned()),
+        model: {
+            // Send the same output reservation the budget was computed from,
+            // otherwise the provider's default (65K) can make input + output
+            // exceed a small window.
+            let mut model = ModelSpec::new(model_hash.to_owned());
+            model.max_output_tokens = Some(output_tokens);
+            model
+        },
         history,
     };
     let invocation = ModelInvocation {
@@ -674,108 +830,477 @@ fn tool_request_text(output: &ActionOutput) -> String {
     )
 }
 
-/// Budget for the review input. A full 933 KB review context (252 diff files
-/// plus 247 context files) reaches ~1.1M tokens and overflows the model, so
-/// the diff gets most of the budget and context files fill what is left.
-fn render_input(start: &ai::StreamBugBotRequest) -> String {
+/// Result of assembling the review prompt.
+struct RenderedInput {
+    text: String,
+    stats: RenderStats,
+}
+
+/// What the renderer kept and dropped, so a large review can be explained
+/// from the logs instead of guessed at.
+#[derive(Default)]
+struct RenderStats {
+    diff_files: usize,
+    diff_included: usize,
+    diff_filtered: usize,
+    diff_truncated: usize,
+    context_included: usize,
+    context_dropped: usize,
+    context_deduplicated: usize,
+    estimated_tokens: u64,
+}
+
+/// Token-metered output buffer. The shared estimator is approximate, so the
+/// budget is a target and the byte ceiling below stays as a hard backstop.
+struct TokenBudget {
+    limit: u64,
+    used: u64,
+}
+
+impl TokenBudget {
+    fn new(limit: u64) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.used)
+    }
+
+    fn push(&mut self, out: &mut String, text: &str) {
+        out.push_str(text);
+        self.used = self.used.saturating_add(estimate_text_tokens(text));
+    }
+
+    /// Appends the longest prefix that still fits. Returns whether the whole
+    /// text was written.
+    fn push_limited(&mut self, out: &mut String, text: &str) -> bool {
+        let remaining = self.remaining();
+        if remaining == 0 {
+            return false;
+        }
+        if estimate_text_tokens(text) <= remaining {
+            self.push(out, text);
+            return true;
+        }
+        let mut low = 0usize;
+        let mut high = text.len();
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            let mut end = mid;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end <= low {
+                break;
+            }
+            if estimate_text_tokens(&text[..end]) <= remaining {
+                low = end;
+            } else {
+                high = end - 1;
+            }
+        }
+        if low > 0 {
+            self.used = self.used.saturating_add(estimate_text_tokens(&text[..low]));
+            out.push_str(&text[..low]);
+        }
+        false
+    }
+}
+
+/// A context file with the diff ranges that mention it, if any.
+struct ContextCandidate<'a> {
+    block: &'a ai::CodeBlock,
+    path: String,
+    ranges: Option<Vec<(i32, i32)>>,
+}
+
+/// Everything one local review needs. Grouped so the spawn site reads as one
+/// job instead of a nine-argument call.
+struct ReviewJob {
+    provider: Arc<dyn Provider>,
+    config: AgentReviewConfig,
+    request_id: String,
+    model_hash: String,
+    budget: ReviewBudget,
+    start: ai::StreamBugBotRequest,
+    receiver: mpsc::UnboundedReceiver<BugbotCommand>,
+    frames: mpsc::UnboundedSender<Bytes>,
+    bugbot: BugbotRegistry,
+}
+
+/// Token split for one review: what the prompt may use and what the answer may
+/// generate. The provider receives the same output value as `max_tokens`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReviewBudget {
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+/// Picks the budget for one review. The model window is the real constraint:
+/// keep room for the answer and for tool results, then apply a safety margin
+/// because the estimator under-counts code tokens. Small windows shrink both
+/// reservations so the review still runs instead of degrading to an empty
+/// prompt. Models without a configured window fall back to 200K.
+fn review_budget(window_tokens: Option<u64>, max_output_tokens: Option<u64>) -> ReviewBudget {
+    let window = window_tokens.filter(|value| *value > 0).unwrap_or(200_000);
+    let output = max_output_tokens
+        .unwrap_or(REVIEW_OUTPUT_TOKENS)
+        .min(REVIEW_OUTPUT_TOKENS)
+        .min(window / 4)
+        .max(1_024);
+    let reserve = TOOL_RESULT_RESERVE_TOKENS.min(window / 8);
+    let usable = window.saturating_sub(output).saturating_sub(reserve);
+    let input_tokens = (usable.saturating_mul(4) / 5).min(STANDARD_INPUT_TOKENS);
+    ReviewBudget {
+        input_tokens,
+        output_tokens: output,
+    }
+}
+
+/// Assembles the review prompt: user instructions, then the diff ordered by
+/// change size, then context files referenced by the diff. Everything is
+/// bounded by the token budget, and files that a reviewer does not need in
+/// full (lock files, generated sources, vendored code) are skipped.
+fn render_input(start: &ai::StreamBugBotRequest, budget_tokens: u64) -> RenderedInput {
+    let mut stats = RenderStats::default();
+    let mut budget = TokenBudget::new(budget_tokens);
     let mut input = String::new();
+
     if let Some(guidelines) = start
         .user_instructions
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     {
-        input.push_str("User instructions for this review:\n");
-        input.push_str(guidelines);
-        input.push_str("\n\n");
+        budget.push(&mut input, "User instructions for this review:\n");
+        budget.push_limited(&mut input, guidelines);
+        budget.push(&mut input, "\n\n");
     }
-    let diff_budget = input.len() + MAX_INPUT_CHARS * 3 / 5;
+
+    let mut diff_ranges: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+    let mut full_files: HashSet<String> = HashSet::new();
+
     if let Some(diff) = &start.git_diff {
-        input.push_str("Git diff:\n");
-        let mut truncated = false;
+        let mut files: Vec<&ai::FileDiff> = Vec::new();
         for file in &diff.diffs {
-            if input.len() >= diff_budget {
-                truncated = true;
-                break;
+            stats.diff_files += 1;
+            let path = normalize_path(&file.to);
+            if path.is_empty() || skipped_path(&path) {
+                stats.diff_filtered += 1;
+                continue;
             }
-            input.push_str(&format!("--- {}\n+++ {}\n", file.from, file.to));
             for chunk in &file.chunks {
-                let remaining = diff_budget.saturating_sub(input.len());
-                if remaining == 0 {
-                    truncated = true;
-                    break;
-                }
-                push_limited(&mut input, &chunk.content, remaining);
-                if !chunk.content.ends_with('\n') {
-                    input.push('\n');
+                // A pure deletion has no new-side lines; anchor its window on
+                // the old-side position so the removed code still gets
+                // surrounding context.
+                if chunk.new_lines > 0 || chunk.old_lines > 0 {
+                    let anchor = if chunk.new_lines > 0 {
+                        chunk.new_start
+                    } else {
+                        chunk.old_start
+                    };
+                    diff_ranges
+                        .entry(path.clone())
+                        .or_default()
+                        .push((anchor.max(1), chunk.new_lines.max(1)));
                 }
             }
-            if truncated {
-                break;
+            files.push(file);
+        }
+        // Biggest changes first: under a bounded budget they carry the most
+        // review value; smaller files fill whatever remains.
+        files.sort_by_key(|file| {
+            std::cmp::Reverse(i64::from(file.added.max(0)) + i64::from(file.removed.max(0)))
+        });
+        budget.push(&mut input, "Git diff:\n");
+        // Keep a share for the context files the diff references; without it a
+        // large diff consumes the whole budget and every context file is
+        // dropped.
+        let diff_limit = if start.context_files.is_empty() {
+            budget_tokens
+        } else {
+            budget_tokens.saturating_mul(3) / 4
+        };
+        let file_count = files.len().max(1) as u64;
+        let per_file = (diff_limit / file_count * 2)
+            .clamp(4_000, (diff_limit / 4).max(4_000))
+            .min(diff_limit);
+        for file in files {
+            if budget.used >= diff_limit || budget.remaining() < 1_000 {
+                stats.diff_truncated += 1;
+                continue;
+            }
+            let allowance = per_file.min(budget.remaining());
+            let complete = append_diff_file(&mut input, &mut budget, file, allowance);
+            stats.diff_included += 1;
+            if complete {
+                full_files.insert(normalize_path(&file.to));
+            } else {
+                stats.diff_truncated += 1;
             }
         }
-        if truncated {
-            input.push_str("[diff truncated to fit the model context]\n");
+        if stats.diff_truncated > 0 {
+            budget.push(
+                &mut input,
+                "[some diff files were omitted or truncated to fit the model context]\n",
+            );
         }
-        input.push('\n');
+        budget.push(&mut input, "\n");
     }
+
     if !start.context_files.is_empty() {
-        // Context files mentioned by the diff come first: they are the ones a
-        // reviewer needs to judge the change.
-        let referenced: Vec<&str> = start
-            .git_diff
-            .as_ref()
-            .map(|diff| diff.diffs.iter().map(|file| file.to.as_str()).collect())
-            .unwrap_or_default();
-        let mut files: Vec<&ai::CodeBlock> = Vec::with_capacity(start.context_files.len());
-        for file in &start.context_files {
-            if referenced
-                .iter()
-                .any(|path| path.ends_with(&file.relative_workspace_path))
-            {
-                files.push(file);
-            }
-        }
-        for file in &start.context_files {
-            if !files.iter().any(|known| std::ptr::eq(*known, file)) {
-                files.push(file);
-            }
-        }
-        input.push_str("Context files:\n");
-        for block in files {
-            let remaining = MAX_INPUT_CHARS.saturating_sub(input.len());
-            if remaining == 0 {
-                input.push_str("[context truncated to fit the model context]\n");
-                break;
-            }
-            input.push_str(&format!("=== {} ===\n", block.relative_workspace_path));
-            if let Some(contents) = block
-                .file_contents
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .or_else(|| Some(block.contents.as_str()).filter(|value| !value.is_empty()))
-            {
-                push_limited(&mut input, contents, remaining);
-                if !contents.ends_with('\n') {
-                    input.push('\n');
+        let mut candidates: Vec<ContextCandidate<'_>> = start
+            .context_files
+            .iter()
+            .map(|block| {
+                let path = normalize_path(&block.relative_workspace_path);
+                let ranges = ranges_for(&diff_ranges, &path).cloned();
+                ContextCandidate {
+                    block,
+                    path,
+                    ranges,
                 }
+            })
+            .collect();
+        // Files the diff touches first: they are what a reviewer needs to
+        // judge the change. Stable sort keeps the client's order otherwise.
+        candidates.sort_by_key(|candidate| candidate.ranges.is_none());
+        budget.push(&mut input, "Context files:\n");
+        for candidate in candidates {
+            let ContextCandidate {
+                block,
+                path,
+                ranges,
+            } = candidate;
+            if path.is_empty() || skipped_path(&path) {
+                stats.context_dropped += 1;
+                continue;
             }
+            let relevant = ranges.is_some();
+            if !relevant && !is_source_path(&path) {
+                stats.context_dropped += 1;
+                continue;
+            }
+            if full_files.iter().any(|known| path_matches(known, &path)) {
+                stats.context_deduplicated += 1;
+                continue;
+            }
+            if budget.remaining() < 256 {
+                stats.context_dropped += 1;
+                continue;
+            }
+            let allowance = (budget_tokens / 12).max(2_000).min(budget.remaining());
+            append_context_file(&mut input, &mut budget, block, ranges.as_deref(), allowance);
+            stats.context_included += 1;
         }
     }
-    input
+
+    stats.estimated_tokens = budget.used;
+    RenderedInput { text: input, stats }
 }
 
-/// Appends as much of `text` as fits in `remaining` bytes without splitting a
-/// UTF-8 character.
-fn push_limited(input: &mut String, text: &str, remaining: usize) {
-    if text.len() <= remaining {
-        input.push_str(text);
+/// Appends one diff file within `allowance` tokens. Returns whether the whole
+/// file fit; a file that did not fit keeps its head and is marked truncated.
+fn append_diff_file(
+    input: &mut String,
+    budget: &mut TokenBudget,
+    file: &ai::FileDiff,
+    allowance: u64,
+) -> bool {
+    let start = budget.used;
+    budget.push(input, &format!("--- {}\n+++ {}\n", file.from, file.to));
+    let mut complete = true;
+    for chunk in &file.chunks {
+        let used = budget.used.saturating_sub(start);
+        if used >= allowance {
+            complete = false;
+            break;
+        }
+        let chunk_allowance = allowance.saturating_sub(used);
+        if estimate_text_tokens(&chunk.content) <= chunk_allowance {
+            budget.push(input, &chunk.content);
+            if !chunk.content.ends_with('\n') {
+                budget.push(input, "\n");
+            }
+            continue;
+        }
+        // One hunk is larger than the file allowance: keep its head, which
+        // carries the @@ range, and stop inside this file.
+        let mut head = String::new();
+        let mut head_tokens = 0u64;
+        for line in chunk.content.lines() {
+            let cost = estimate_text_tokens(line).saturating_add(1);
+            if head_tokens + cost > chunk_allowance {
+                break;
+            }
+            head.push_str(line);
+            head.push('\n');
+            head_tokens += cost;
+        }
+        if !head.is_empty() {
+            budget.push(input, &head);
+        }
+        budget.push(input, "[... hunk truncated ...]\n");
+        complete = false;
+        break;
+    }
+    complete
+}
+
+/// Appends one context file. Files referenced by the diff are sliced to the
+/// lines around the hunks; the rest keep their head. This beats cutting a file
+/// at an arbitrary byte offset, which usually drops the interesting part.
+fn append_context_file(
+    input: &mut String,
+    budget: &mut TokenBudget,
+    block: &ai::CodeBlock,
+    ranges: Option<&[(i32, i32)]>,
+    allowance: u64,
+) {
+    budget.push(
+        input,
+        &format!("=== {} ===\n", block.relative_workspace_path),
+    );
+    let Some(contents) = block
+        .file_contents
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| Some(block.contents.as_str()).filter(|value| !value.is_empty()))
+    else {
+        budget.push(input, "[empty file]\n");
         return;
+    };
+    let lines: Vec<&str> = contents.lines().collect();
+    let total = lines.len();
+    let start = budget.used;
+    let mut windows = ranges
+        .filter(|ranges| !ranges.is_empty())
+        .map(|ranges| context_windows(ranges, total))
+        .unwrap_or_default();
+    if windows.is_empty() {
+        let head = if ranges.is_some() {
+            CONTEXT_HEAD_LINES
+        } else {
+            UNREFERENCED_CONTEXT_HEAD_LINES
+        };
+        if total > 0 {
+            windows.push((1, total.min(head)));
+        }
     }
-    let mut end = remaining;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    for (index, (from, to)) in windows.iter().enumerate() {
+        if index > 0 {
+            budget.push(input, "...\n");
+        }
+        budget.push(input, &format!("[lines {from}-{to} of {total}]\n"));
+        for number in *from..=*to {
+            let used = budget.used.saturating_sub(start);
+            let line = lines[number - 1];
+            let cost = estimate_text_tokens(line).saturating_add(1);
+            if used + cost > allowance {
+                budget.push(
+                    input,
+                    &format!("[... {} lines omitted ...]\n", to - number + 1),
+                );
+                return;
+            }
+            budget.push(input, line);
+            budget.push(input, "\n");
+        }
     }
-    input.push_str(&text[..end]);
+}
+
+/// Merges the windows around diff hunks into a small list of line ranges,
+/// clamped to the file size.
+fn context_windows(ranges: &[(i32, i32)], total: usize) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter_map(|(start, count)| {
+            if *count <= 0 || total == 0 {
+                return None;
+            }
+            let from = (*start as i64 - CONTEXT_WINDOW_LINES as i64).max(1) as usize;
+            let to = (*start as i64 + *count as i64 + CONTEXT_WINDOW_LINES as i64)
+                .min(total as i64)
+                .max(1) as usize;
+            (from <= to).then_some((from, to))
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in spans {
+        if let Some((_, last_to)) = merged.last_mut() {
+            if from <= last_to.saturating_add(1) {
+                *last_to = (*last_to).max(to);
+                continue;
+            }
+        }
+        merged.push((from, to));
+    }
+    merged
+}
+
+fn normalize_path(path: &str) -> String {
+    let path = path.trim();
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let path = path
+        .strip_prefix("a/")
+        .or_else(|| path.strip_prefix("b/"))
+        .unwrap_or(path);
+    path.to_owned()
+}
+
+fn skipped_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if SKIPPED_FILE_NAMES.contains(&name) {
+        return true;
+    }
+    if SKIPPED_FILE_SUFFIXES
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        return true;
+    }
+    // Paths are workspace-relative, so a root-level `dist/foo.js` has no
+    // leading slash; normalize both sides before matching directory names.
+    let anchored = format!("/{lower}");
+    SKIPPED_DIRS.iter().any(|dir| anchored.contains(dir))
+}
+
+/// Whether two workspace paths name the same file. Relative paths must match
+/// exactly: `Cargo.toml` and `server/Cargo.toml` are different files. Only an
+/// absolute path may be shortened to a workspace-relative one.
+fn path_matches(known: &str, path: &str) -> bool {
+    if known.is_empty() || path.is_empty() {
+        return false;
+    }
+    if known == path {
+        return true;
+    }
+    let shortened = |full: &str, relative: &str| {
+        full.starts_with('/')
+            && full
+                .strip_suffix(relative)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+    };
+    shortened(known, path) || shortened(path, known)
+}
+
+fn is_source_path(path: &str) -> bool {
+    let extension = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    SOURCE_EXTENSIONS.contains(&extension.as_str())
+}
+
+fn ranges_for<'a>(
+    diff_ranges: &'a HashMap<String, Vec<(i32, i32)>>,
+    path: &str,
+) -> Option<&'a Vec<(i32, i32)>> {
+    if let Some(ranges) = diff_ranges.get(path) {
+        return Some(ranges);
+    }
+    diff_ranges
+        .iter()
+        .find(|(known, _)| path_matches(known, path))
+        .map(|(_, ranges)| ranges)
 }
 
 fn parse_action(text: &str) -> Result<ActionOutput> {
@@ -976,6 +1501,8 @@ mod tests {
                 content: "x".repeat(400_000),
                 ..Default::default()
             }],
+            added: 10_000,
+            removed: 10_000,
             ..Default::default()
         };
         let start = ai::StreamBugBotRequest {
@@ -985,13 +1512,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let input = render_input(&start);
+        let rendered = render_input(&start, 20_000);
         assert!(
-            input.len() <= MAX_INPUT_CHARS + 4096,
-            "input was {} bytes",
-            input.len()
+            rendered.stats.estimated_tokens <= 20_000,
+            "input was {} tokens",
+            rendered.stats.estimated_tokens
         );
-        assert!(input.contains("[diff truncated to fit the model context]"));
+        assert!(rendered.text.contains("hunk truncated"));
+        assert!(rendered.stats.diff_truncated > 0);
     }
 
     #[test]
@@ -1003,6 +1531,8 @@ mod tests {
                     to: "b.rs".into(),
                     chunks: vec![ai::file_diff::Chunk {
                         content: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                        new_start: 1,
+                        new_lines: 1,
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -1016,10 +1546,248 @@ mod tests {
             }],
             ..Default::default()
         };
-        let input = render_input(&start);
-        assert!(input.contains("--- a.rs"));
-        assert!(input.contains("@@ -1 +1 @@"));
-        assert!(input.contains("=== ctx.rs ==="));
-        assert!(input.contains("fn ctx() {}"));
+        let rendered = render_input(&start, 100_000);
+        assert!(rendered.text.contains("--- a.rs"));
+        assert!(rendered.text.contains("@@ -1 +1 @@"));
+        assert!(rendered.text.contains("=== ctx.rs ==="));
+        assert!(rendered.text.contains("fn ctx() {}"));
+    }
+
+    #[test]
+    fn skips_lock_and_generated_files() {
+        let start = ai::StreamBugBotRequest {
+            git_diff: Some(ai::GitDiff {
+                diffs: vec![
+                    ai::FileDiff {
+                        from: "a/package-lock.json".into(),
+                        to: "b/package-lock.json".into(),
+                        chunks: vec![ai::file_diff::Chunk {
+                            content: "+huge lock diff\n".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    ai::FileDiff {
+                        from: "a/app.min.js".into(),
+                        to: "b/app.min.js".into(),
+                        chunks: vec![ai::file_diff::Chunk {
+                            content: "+minified\n".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    ai::FileDiff {
+                        from: "a/main.rs".into(),
+                        to: "b/main.rs".into(),
+                        chunks: vec![ai::file_diff::Chunk {
+                            content: "+fn main() {}\n".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rendered = render_input(&start, 100_000);
+        assert!(!rendered.text.contains("package-lock.json"));
+        assert!(!rendered.text.contains("app.min.js"));
+        assert!(rendered.text.contains("main.rs"));
+        assert_eq!(rendered.stats.diff_filtered, 2);
+    }
+
+    #[test]
+    fn context_covered_by_a_full_diff_is_not_repeated() {
+        let start = ai::StreamBugBotRequest {
+            git_diff: Some(ai::GitDiff {
+                diffs: vec![ai::FileDiff {
+                    from: "a/src/main.rs".into(),
+                    to: "b/src/main.rs".into(),
+                    chunks: vec![ai::file_diff::Chunk {
+                        content: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                        new_start: 1,
+                        new_lines: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            context_files: vec![ai::CodeBlock {
+                relative_workspace_path: "src/main.rs".into(),
+                file_contents: Some("full file contents".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rendered = render_input(&start, 100_000);
+        assert!(!rendered.text.contains("full file contents"));
+        assert_eq!(rendered.stats.context_deduplicated, 1);
+    }
+
+    #[test]
+    fn context_window_follows_the_diff_hunks() {
+        let contents = (1..=400)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = ai::StreamBugBotRequest {
+            git_diff: Some(ai::GitDiff {
+                diffs: vec![ai::FileDiff {
+                    from: "a/src/lib.rs".into(),
+                    to: "b/src/lib.rs".into(),
+                    chunks: vec![ai::file_diff::Chunk {
+                        // Large enough that the diff itself is truncated, so
+                        // the context file is not deduplicated away.
+                        content: format!("@@ -200 +200 @@\n{}\n", "x".repeat(120_000)),
+                        new_start: 200,
+                        new_lines: 1,
+                        ..Default::default()
+                    }],
+                    added: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            context_files: vec![ai::CodeBlock {
+                relative_workspace_path: "src/lib.rs".into(),
+                file_contents: Some(contents),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rendered = render_input(&start, 100_000);
+        assert!(rendered.text.contains("[lines 160-241 of 400]"));
+        assert!(rendered.text.contains("line 200"));
+        assert!(!rendered.text.contains("line 1\n"));
+        assert!(!rendered.text.contains("line 400"));
+    }
+
+    #[test]
+    fn biggest_diff_files_come_first() {
+        let file = |name: &str, added: i32| ai::FileDiff {
+            from: format!("a/{name}"),
+            to: format!("b/{name}"),
+            chunks: vec![ai::file_diff::Chunk {
+                content: format!("+{name}\n"),
+                ..Default::default()
+            }],
+            added,
+            ..Default::default()
+        };
+        let start = ai::StreamBugBotRequest {
+            git_diff: Some(ai::GitDiff {
+                diffs: vec![file("small.rs", 1), file("large.rs", 100)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rendered = render_input(&start, 100_000);
+        assert!(rendered.text.find("large.rs").unwrap() < rendered.text.find("small.rs").unwrap());
+    }
+
+    #[test]
+    fn review_budget_is_window_aware() {
+        assert_eq!(
+            review_budget(Some(200_000), None),
+            ReviewBudget {
+                input_tokens: STANDARD_INPUT_TOKENS,
+                output_tokens: REVIEW_OUTPUT_TOKENS,
+            }
+        );
+        assert_eq!(
+            review_budget(Some(128_000), None),
+            ReviewBudget {
+                input_tokens: 76_800,
+                output_tokens: REVIEW_OUTPUT_TOKENS,
+            }
+        );
+        // A small window shrinks the output and tool reservations instead of
+        // leaving no room for the review input.
+        assert_eq!(
+            review_budget(Some(32_000), Some(16_000)),
+            ReviewBudget {
+                input_tokens: 16_000,
+                output_tokens: 8_000,
+            }
+        );
+    }
+
+    #[test]
+    fn pure_deletion_still_opens_a_context_window() {
+        let contents = (1..=400)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = ai::StreamBugBotRequest {
+            git_diff: Some(ai::GitDiff {
+                diffs: vec![ai::FileDiff {
+                    from: "a/src/lib.rs".into(),
+                    to: "b/src/lib.rs".into(),
+                    chunks: vec![ai::file_diff::Chunk {
+                        content: format!("@@ -200,1 +200,0 @@\n-{}\n", "x".repeat(120_000)),
+                        old_start: 200,
+                        old_lines: 1,
+                        new_start: 200,
+                        new_lines: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            context_files: vec![ai::CodeBlock {
+                relative_workspace_path: "src/lib.rs".into(),
+                file_contents: Some(contents),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rendered = render_input(&start, 100_000);
+        assert!(rendered.text.contains("[lines 160-241 of 400]"));
+    }
+
+    #[test]
+    fn root_level_build_directories_are_skipped() {
+        let start = ai::StreamBugBotRequest {
+            git_diff: Some(ai::GitDiff {
+                diffs: vec![ai::FileDiff {
+                    from: "a/dist/bundle.js".into(),
+                    to: "b/dist/bundle.js".into(),
+                    chunks: vec![ai::file_diff::Chunk {
+                        content: "+bundle\n".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rendered = render_input(&start, 100_000);
+        assert!(!rendered.text.contains("bundle.js"));
+        assert_eq!(rendered.stats.diff_filtered, 1);
+    }
+
+    #[test]
+    fn path_matching_stops_at_separators() {
+        assert!(path_matches("src/main.rs", "src/main.rs"));
+        assert!(path_matches("/Users/me/repo/src/main.rs", "src/main.rs"));
+        assert!(!path_matches("Cargo.toml", "server/Cargo.toml"));
+        assert!(!path_matches("main.rs", "src/main.rs"));
+        assert!(!path_matches("", "src/main.rs"));
+    }
+
+    #[test]
+    fn tool_results_stay_within_the_total_reserve() {
+        assert_eq!(limit_tool_result("short", 10), "short");
+        assert_eq!(
+            limit_tool_result("0123456789", 0),
+            "[tool result budget exhausted]"
+        );
+        let capped = limit_tool_result("0123456789", 4);
+        assert!(capped.starts_with("0123"));
+        assert!(capped.ends_with("[tool result truncated]"));
     }
 }

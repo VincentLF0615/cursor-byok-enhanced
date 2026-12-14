@@ -400,14 +400,30 @@ fn anthropic_messages(messages: &[ProjectedMessage]) -> Result<Vec<Value>> {
     Ok(output)
 }
 
+/// Marks the stable prefix and the newest turn. The first user message carries
+/// the review input (diff plus context) and is identical between rounds, so
+/// keeping a breakpoint on it lets the provider reuse that prefix; marking
+/// only the latest user message would move the breakpoint past the large
+/// prefix and lose the cache. Anthropic accepts up to four breakpoints, and
+/// the system prompt uses one, so two message breakpoints are safe.
 fn mark_cache_breakpoint(messages: &mut [Value]) {
-    let Some(message) = messages
-        .iter_mut()
-        .rev()
-        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-    else {
+    let users: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.get("role").and_then(Value::as_str) == Some("user"))
+        .map(|(index, _)| index)
+        .collect();
+    let Some(&first) = users.first() else {
         return;
     };
+    mark_message_cache_breakpoint(&mut messages[first]);
+    let last = users[users.len() - 1];
+    if last != first {
+        mark_message_cache_breakpoint(&mut messages[last]);
+    }
+}
+
+fn mark_message_cache_breakpoint(message: &mut Value) {
     let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
         return;
     };
@@ -543,5 +559,48 @@ mod tests {
         assert_eq!(usage.context_input_tokens, Some(100_766));
         assert_eq!(usage.output_tokens, Some(191));
         assert_eq!(usage.total_tokens, Some(100_957));
+    }
+
+    #[test]
+    fn cache_breakpoints_keep_the_stable_prefix_and_the_latest_turn() {
+        let mut messages = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "review input"}]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "{\"action\":\"tool\"}"}]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "tool result"}]
+            }),
+        ];
+        mark_cache_breakpoint(&mut messages);
+
+        for index in [0usize, 2] {
+            assert_eq!(
+                messages[index]["content"][0]["cache_control"]["type"], "ephemeral",
+                "message {index} lost its breakpoint"
+            );
+        }
+        assert!(
+            messages[1]["content"][0].get("cache_control").is_none(),
+            "assistant messages must not carry breakpoints"
+        );
+    }
+
+    #[test]
+    fn a_single_user_message_gets_one_breakpoint() {
+        let mut messages = vec![serde_json::json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "review input"}]
+        })];
+        mark_cache_breakpoint(&mut messages);
+        assert_eq!(
+            messages[0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
     }
 }
