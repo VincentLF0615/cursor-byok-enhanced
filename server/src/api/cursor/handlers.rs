@@ -33,7 +33,22 @@ pub fn router(
     registry: TransportRegistry,
     clients: crate::network::NetworkClients,
 ) -> Result<Router> {
-    let proxy = CursorProxy::cursor(clients);
+    router_with_upstream(registry, clients, None)
+}
+
+/// Builds the Cursor router, optionally forwarding unrecognized traffic to an
+/// explicit upstream base URL. `None` keeps the production Cursor upstream; the
+/// override exists for integration tests with a local fake upstream.
+#[doc(hidden)]
+pub fn router_with_upstream(
+    registry: TransportRegistry,
+    clients: crate::network::NetworkClients,
+    upstream: Option<String>,
+) -> Result<Router> {
+    let proxy = match upstream {
+        Some(upstream) => CursorProxy::with_upstream(clients, upstream),
+        None => CursorProxy::cursor(clients),
+    };
     let knowledge = knowledge::KnowledgeService::managed()?;
     Ok(router_with_proxy(registry, proxy, knowledge))
 }
@@ -233,7 +248,43 @@ async fn bidi_handler(
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
     let request: ai::BidiAppendRequest = connect::decode_unary(&body)?;
-    let decoded = bidi::decode(&request)?;
+    let decoded = match bidi::decode(&request) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            // Agent Review (bugbot) opens its session with a BidiAppend whose
+            // payload is a StreamBugBotAgenticClientMessage, not the
+            // AgentClientMessage this server decodes for Run sessions. Those
+            // sessions belong to the Cursor upstream: forward the append
+            // untouched instead of failing it with a 400, which left the
+            // paired SSE stream waiting for a start that never arrived
+            // (issue #26).
+            let request_id = request
+                .request_id
+                .as_ref()
+                .map(|id| id.request_id.as_str())
+                .unwrap_or("");
+            if request_id.is_empty() || !bidi::carries_foreign_payload(&request) {
+                // Empty or malformed appends stay local client errors; only a
+                // payload that belongs to another protocol is forwarded.
+                return Err(error);
+            }
+            tracing::info!(
+                %error,
+                request_id,
+                "unrecognized bidi append; forwarding to Cursor upstream"
+            );
+            // Keep the rest of this session on the upstream route. Later
+            // appends (exec results, KV updates) can decode as a model-less
+            // AgentClientMessage and would otherwise be mistaken for a local
+            // Run and swallowed here, leaving the upstream stream incomplete.
+            registry.mark_upstream(request_id).await;
+            return proxy::forward(
+                Extension(proxy),
+                Request::from_parts(parts, Body::from(body)),
+            )
+            .await;
+        }
+    };
     let first_model = decoded.model_id().map(str::to_owned);
     let conversation_id = decoded.conversation_id().map(str::to_owned);
     let trace_metadata = decoded.trace_metadata();

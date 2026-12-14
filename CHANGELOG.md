@@ -3,6 +3,13 @@
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
+## 0.2.25 — 2026-12-14
+
+- **修复（Agent Review 一直 Reviewing）**：Cursor 的 Agent Review（bugbot）在 `cursor.general.disableHttp2` 下通过 `BidiAppend` 上传 `StreamBugBotAgenticClientMessage`。桥接此前把它当作 Run 会话的 `AgentClientMessage` 解码，失败后返回 400，配对的下行 SSE 永远等不到 start，界面无限停在「Reviewing your changes...」（issue #26）。现在无法解码的 `BidiAppend` 原样转发 Cursor 上游，并把该 `request_id` 标记为 upstream 路由，同一会话后续可解码的消息（KV / exec 结果）也不会再被误判为本地 Run。
+- **测试**：新增 `server/tests/agent_review.rs`：bugbot 载荷转发上游、可解码消息不泄漏上游、bugbot 载荷不能解码为 `AgentClientMessage` 三条用例。
+- **边界**：Agent Review 仍使用 Cursor 官方模型（默认 `claude-sonnet-5-thinking-high`）与官方计费，Magpie 不参与；无官方权益时由上游返回明确错误，不再无限等待。
+- 版本号升至 0.2.25。
+
 ## 0.2.24 — 2026-12-09
 
 - **修复（桥接默认思考档位）**：无头桥接中 `endpoint: "anthropic"` 的模型不再继承桌面应用的 `xhigh` thinking 默认。`catalogue()` 显式写入 `anthropic_thinking_effort: "none"`，`normalize_model_input` 将 `none` 归一为未设置；Cursor 请求显式携带的 effort / thinking 仍然优先透传。此前仅切换请求格式就会把模型推到最高推理档，导致探索性工具调用（尤其是读文件）异常增多。

@@ -56,6 +56,19 @@ impl CursorProxy {
     async fn client(&self) -> Result<reqwest::Client> {
         self.clients.cursor_client().await
     }
+
+    /// Points forwarding at an explicit base URL. Used by integration tests to
+    /// stand in a local upstream; production wiring always uses [`Self::cursor`].
+    #[doc(hidden)]
+    pub fn with_upstream(
+        clients: crate::network::NetworkClients,
+        upstream: impl Into<String>,
+    ) -> Self {
+        Self {
+            clients,
+            upstream: upstream.into(),
+        }
+    }
 }
 
 pub async fn forward(

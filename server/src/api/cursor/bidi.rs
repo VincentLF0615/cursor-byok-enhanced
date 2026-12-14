@@ -158,6 +158,30 @@ fn history_image_count(history: &agent::ConversationHistory) -> usize {
         .sum()
 }
 
+/// Extracts the append payload in either wire encoding: raw protobuf bytes in
+/// `data_binary` (Cursor 3.29+), or hex in `data` (3.28 and earlier).
+fn payload(request: &ai::BidiAppendRequest) -> Result<Vec<u8>> {
+    if !request.data_binary.is_empty() {
+        Ok(request.data_binary.clone())
+    } else if !request.data.is_empty() {
+        hex::decode(&request.data)
+            .map_err(|error| Error::Protocol(format!("invalid BidiAppend hex: {error}")))
+    } else {
+        Err(Error::Protocol(
+            "BidiAppend contains no AgentClientMessage".into(),
+        ))
+    }
+}
+
+/// Whether the append carries a payload that is not an AgentClientMessage.
+/// Cursor's Agent Review (bugbot) opens its session this way; those appends
+/// belong to the upstream. Empty or malformed appends are client errors and
+/// must stay local.
+pub fn carries_foreign_payload(request: &ai::BidiAppendRequest) -> bool {
+    payload(request)
+        .is_ok_and(|payload| agent::AgentClientMessage::decode(payload.as_slice()).is_err())
+}
+
 pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
     let request_id = request
         .request_id
@@ -165,20 +189,7 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
         .map(|id| id.request_id.as_str())
         .filter(|id| !id.is_empty())
         .ok_or_else(|| Error::Protocol("BidiAppend request_id is required".into()))?;
-    // Cursor 3.29+ sends the AgentClientMessage as raw protobuf bytes in
-    // `data_binary` (client gate `bidi_append_binary_encoding_disabled`
-    // defaults to off); Cursor 3.28 and earlier send hex in `data`.
-    // Accept either encoding so both client generations keep working.
-    let payload = if !request.data_binary.is_empty() {
-        request.data_binary.clone()
-    } else if !request.data.is_empty() {
-        hex::decode(&request.data)
-            .map_err(|error| Error::Protocol(format!("invalid BidiAppend hex: {error}")))?
-    } else {
-        return Err(Error::Protocol(
-            "BidiAppend contains no AgentClientMessage".into(),
-        ));
-    };
+    let payload = payload(request)?;
     let message = match agent::AgentClientMessage::decode(payload.as_slice()) {
         Ok(message) => message,
         Err(error) => {
