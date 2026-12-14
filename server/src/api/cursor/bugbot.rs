@@ -7,12 +7,7 @@
 //! ask for read-only repository context (read / grep / ls), the engine asks the
 //! client to execute it over the agent exec protocol, and the final round
 //! returns structured bug reports.
-use std::{
-    collections::HashMap,
-    convert::Infallible,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
     body::{to_bytes, Body},
@@ -28,11 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cursor::{
-        protocol::{
-            connect,
-            proto::aiserver::v1 as ai,
-            proto::agent::v1 as agent,
-        },
+        protocol::{connect, proto::agent::v1 as agent, proto::aiserver::v1 as ai},
         services::bugbot::AgentReviewConfig,
         transport::TransportRegistry,
     },
@@ -109,14 +100,14 @@ impl BugbotRegistry {
         let Some(sender) = sessions.get(request_id) else {
             return false;
         };
-        sender.send(BugbotCommand::Client(Box::new(message))).is_ok()
+        sender
+            .send(BugbotCommand::Client(Box::new(message)))
+            .is_ok()
     }
 
     fn subscribe(&self, request_id: &str) -> mpsc::UnboundedReceiver<BugbotCommand> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        self.sessions
-            .lock()
-            .insert(request_id.to_owned(), sender);
+        self.sessions.lock().insert(request_id.to_owned(), sender);
         receiver
     }
 
@@ -255,7 +246,10 @@ async fn run_review(
         "bugbot review started"
     );
     let _ = frames.send(response_frame(ai::StreamBugBotResponse {
-        status: Some(status(ai::bug_bot_status::Status::InProgress, "Reviewing changes...")),
+        status: Some(status(
+            ai::bug_bot_status::Status::InProgress,
+            "Reviewing changes...",
+        )),
         ..Default::default()
     }));
     let input = render_input(&start);
@@ -300,7 +294,10 @@ async fn run_review(
                 continue;
             };
             tracing::info!(request_id = %request_id, round, tool, "bugbot tool requested");
-            if frames.send(exec_frame(round as u32 + 1, &exec_id, exec)).is_err() {
+            if frames
+                .send(exec_frame(round as u32 + 1, &exec_id, exec))
+                .is_err()
+            {
                 return;
             }
             let result = wait_exec(&mut receiver, &exec_id).await;
@@ -339,7 +336,10 @@ async fn run_review(
         );
         let _ = frames.send(response_frame(ai::StreamBugBotResponse {
             bug_reports: Some(review.reports),
-            status: Some(status(ai::bug_bot_status::Status::Done, "Agent Review complete")),
+            status: Some(status(
+                ai::bug_bot_status::Status::Done,
+                "Agent Review complete",
+            )),
             summary: Some(review.summary),
             num_turns: Some(round as i32 + 1),
             ..Default::default()
@@ -397,17 +397,17 @@ fn exec_request(
     output: &ActionOutput,
 ) -> Option<agent::exec_server_message::Message> {
     match tool {
-        "read" if !output.path.is_empty() => {
-            Some(agent::exec_server_message::Message::ReadArgs(agent::ReadArgs {
+        "read" if !output.path.is_empty() => Some(agent::exec_server_message::Message::ReadArgs(
+            agent::ReadArgs {
                 path: output.path.clone(),
                 tool_call_id: exec_id.into(),
                 offset: None,
                 limit: Some(2_000),
                 encoding_hint: None,
-            }))
-        }
-        "grep" if !output.pattern.is_empty() => {
-            Some(agent::exec_server_message::Message::GrepArgs(agent::GrepArgs {
+            },
+        )),
+        "grep" if !output.pattern.is_empty() => Some(
+            agent::exec_server_message::Message::GrepArgs(agent::GrepArgs {
                 pattern: output.pattern.clone(),
                 path: Some(output.path.clone()).filter(|path| !path.is_empty()),
                 glob: Some(output.glob.clone()).filter(|glob| !glob.is_empty()),
@@ -415,8 +415,8 @@ fn exec_request(
                 head_limit: Some(100),
                 tool_call_id: exec_id.into(),
                 ..Default::default()
-            }))
-        }
+            }),
+        ),
         "ls" => Some(agent::exec_server_message::Message::LsArgs(agent::LsArgs {
             path: if output.path.is_empty() {
                 ".".into()
@@ -514,11 +514,12 @@ fn render_grep(result: &agent::GrepResult) -> String {
             }
         }
     }
-    if success
-        .workspace_results
-        .values()
-        .any(|result| matches!(result.result, Some(agent::grep_union_result::Result::Count(_))))
-    {
+    if success.workspace_results.values().any(|result| {
+        matches!(
+            result.result,
+            Some(agent::grep_union_result::Result::Count(_))
+        )
+    }) {
         return text;
     }
     if text.is_empty() {
@@ -786,17 +787,13 @@ fn parse_action(text: &str) -> Result<ActionOutput> {
         let Ok(output) = serde_json::from_str::<ActionOutput>(candidate) else {
             continue;
         };
-        if !output.action.is_empty()
-            || !output.issues.is_empty()
-            || !output.summary.is_empty()
-        {
+        if !output.action.is_empty() || !output.issues.is_empty() || !output.summary.is_empty() {
             return Ok(output);
         }
         fallback.get_or_insert(output);
     }
-    fallback.ok_or_else(|| {
-        crate::Error::Provider("Agent Review model returned no JSON object".into())
-    })
+    fallback
+        .ok_or_else(|| crate::Error::Provider("Agent Review model returned no JSON object".into()))
 }
 
 /// Returns every balanced top-level `{...}` object in `text`, respecting
@@ -884,9 +881,7 @@ fn status(status: ai::bug_bot_status::Status, message: &str) -> ai::BugBotStatus
 
 fn response_frame(response: ai::StreamBugBotResponse) -> Bytes {
     let message = ai::StreamBugBotAgenticServerMessage {
-        message: Some(
-            ai::stream_bug_bot_agentic_server_message::Message::BugbotResponse(response),
-        ),
+        message: Some(ai::stream_bug_bot_agentic_server_message::Message::BugbotResponse(response)),
     };
     connect::encode_message(&message).unwrap_or_else(|_| connect::encode_end_stream())
 }
@@ -935,10 +930,9 @@ mod tests {
 
     #[test]
     fn parses_fenced_json_with_surrounding_text() {
-        let review = parse_review(
-            "Here you go:\n```json\n{\"summary\":\"s\",\"issues\":[]}\n```\nDone.",
-        )
-        .unwrap();
+        let review =
+            parse_review("Here you go:\n```json\n{\"summary\":\"s\",\"issues\":[]}\n```\nDone.")
+                .unwrap();
         assert_eq!(review.summary, "s");
         assert!(review.reports.bug_reports.is_empty());
     }
@@ -950,10 +944,8 @@ mod tests {
 
     #[test]
     fn parses_tool_action() {
-        let output = parse_action(
-            r#"{"action":"tool","tool":"read","path":"src/main.rs"}"#,
-        )
-        .unwrap();
+        let output =
+            parse_action(r#"{"action":"tool","tool":"read","path":"src/main.rs"}"#).unwrap();
         assert_eq!(output.action, "tool");
         assert_eq!(output.tool, "read");
         assert_eq!(output.path, "src/main.rs");

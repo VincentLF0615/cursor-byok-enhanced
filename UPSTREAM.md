@@ -13,7 +13,7 @@
 
 原作者已归档 `leookun/cursor-byok`。归档 HEAD 比 `v1.0.1` 多出上游自己的“外部 API”功能提交；本仓库保留这些提交与完整 git 历史，增强提交位于归档 HEAD 之后。
 
-增强引擎版本：`0.2.25`。本仓库既可作为独立网关与桌面应用运行，也作为下游插件的底层引擎被直接构建。相对归档 HEAD 的差异见 [docs/ENGINE-CHANGES.md](./docs/ENGINE-CHANGES.md)；版本与下游约定见 [docs/SYNC.md](./docs/SYNC.md)。
+增强引擎版本：`0.2.26`。本仓库既可作为独立网关与桌面应用运行，也作为下游插件的底层引擎被直接构建。相对归档 HEAD 的差异见 [docs/ENGINE-CHANGES.md](./docs/ENGINE-CHANGES.md)；版本与下游约定见 [docs/SYNC.md](./docs/SYNC.md)。
 
 ## 语义检索组件（上游保留）
 

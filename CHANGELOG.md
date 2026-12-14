@@ -3,6 +3,14 @@
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
+## 0.2.26 — 2026-12-14
+
+- **新增（Agent Review Magpie 模式）**：控制台可选择 Agent Review 由 Cursor 官方模型或指定 Magpie 模型执行。Magpie 模式下引擎本地服务 `StreamBugBotAgenticSSE`，解析 `StreamBugBotRequest`（diff / 上下文文件 / 指令），调用 Magpie 模型并返回 `BugReports`；输入按 600K 字符预算裁剪，避免超出模型上下文。
+- **多轮工具协议**：支持 read/grep/ls 的 `ExecServerMessage` 往返与多轮迭代（默认 5 轮，deep_review 8 轮）；当前 Cursor 客户端只回心跳、不执行本地工具时，15 秒后降级为直接输出结论（日志 `tools_unavailable=true`），不再多轮空等。
+- **修复**：`Connection.agentReview` 按 camelCase 反序列化（此前会静默回落官方模式）；控制台配置的模型 ID 通过 `store.model_by_id` 解析为 provider hash（此前报 unknown model）。
+- **测试**：新增 Agent Review 单测（配置、路由、JSON 多对象解析、输入预算、工具动作）。
+- 版本号升至 0.2.26。
+
 ## 0.2.25 — 2026-12-14
 
 - **修复（Agent Review 一直 Reviewing）**：Cursor 的 Agent Review（bugbot）在 `cursor.general.disableHttp2` 下通过 `BidiAppend` 上传 `StreamBugBotAgenticClientMessage`。桥接此前把它当作 Run 会话的 `AgentClientMessage` 解码，失败后返回 400，配对的下行 SSE 永远等不到 start，界面无限停在「Reviewing your changes...」（issue #26）。现在无法解码的 `BidiAppend` 原样转发 Cursor 上游，并把该 `request_id` 标记为 upstream 路由，同一会话后续可解码的消息（KV / exec 结果）也不会再被误判为本地 Run。

@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.25`，发布标签 `engine-0.2.25`
+- 当前引擎版本：`0.2.26`，发布标签 `engine-0.2.26`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.25 -m "cursor-byok-enhanced engine 0.2.25"
+git tag -a engine-0.2.26 -m "cursor-byok-enhanced engine 0.2.26"
 git push origin main
-git push origin engine-0.2.25
+git push origin engine-0.2.26
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.25
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.25 --depth 1 \
+git clone --branch engine-0.2.26 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.26` | `0.2.72` | Agent Review 支持 Magpie 模型（控制台选择、本地 review、多轮工具协议；客户端不执行本地工具时降级为直接结论） |
 | `0.2.25` | `0.2.71` | Agent Review（bugbot）上行 `BidiAppend` 回退转发上游，修复无限 Reviewing（issue #26） |
 | `0.2.24` | `0.2.67` | 桥接 Anthropic 模型不再继承桌面端 `xhigh` thinking 默认，仅透传 Cursor 显式请求的 effort |
 | `0.2.23` | `0.2.64` | 首次同步：上行双编码、3.27/3.33 兼容、后台子代理完成链路、MCP 紧凑目录、轻量模式、Linux 信任与 vendored OpenSSL |

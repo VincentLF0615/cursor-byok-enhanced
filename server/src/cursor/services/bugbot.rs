@@ -79,8 +79,6 @@ mod tests {
         ] {
             assert!(is_bugbot_path(path), "{path}");
         }
-        assert!(!is_bugbot_path(
-            "/aiserver.v1.AiService/StreamDiffReview"
-        ));
+        assert!(!is_bugbot_path("/aiserver.v1.AiService/StreamDiffReview"));
     }
 }
