@@ -57,13 +57,23 @@ impl ToolCompletion {
         self.read_image.take()
     }
 
-    pub(crate) fn persist_read_image(&mut self, blob_id: &BlobId, image: &ReadImage) -> Result<()> {
+    /// Attaches a Read-tool image to the model-visible result. Cursor has no
+    /// dedicated model image field on the wire, so the model projection reads
+    /// the bytes back from the local Blob store through this reference.
+    pub(crate) fn attach_read_image(&mut self, blob_id: &BlobId, image: &ReadImage) {
         self.result.content = format!("Read image file: {}", image.path);
         self.result.image = Some(ToolImageReference {
             blob_id: blob_id.to_base64(),
             mime_type: image.mime_type.clone(),
             path: image.path.clone(),
         });
+    }
+
+    /// Rewrites the wire result to reference the Blob instead of carrying the
+    /// inline bytes. Only valid once the Blob has been synchronized to Cursor;
+    /// otherwise the tool card renders from a Blob the client does not have.
+    pub(crate) fn persist_read_image(&mut self, blob_id: &BlobId, image: &ReadImage) -> Result<()> {
+        self.attach_read_image(blob_id, image);
         let Some(pb::tool_call::Tool::ReadToolCall(call)) = self.tool_call.tool.as_mut() else {
             return Err(Error::Protocol(
                 "Read image completion has no Read tool state".into(),

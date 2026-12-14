@@ -3,6 +3,14 @@
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
+## 0.2.27 — 2026-12-14
+
+- **修复（Read 图片工具卡片裂图，issue #28）**：Agent 通过 `Read` 读取本地图片/截图后，模型能看到图，但 Cursor 聊天窗口的工具卡片显示裂图。根因是 `ConversationOutput::forward_completion` 只把图片写入本地 `bridge.db`，随后把工具结果改写成引用式 `DataBlobId`，却从未通过 `SetBlobArgs` 把该 Blob 同步给 Cursor；客户端渲染时查不到 Blob，重试后回退 `mg-media://` fetch，触发 CSP/CORS 拦截，最终显示裂图。现在先经 `BlobSynchronizer::persist` 同步图片 Blob，再改写为 `DataBlobId`；同步失败时保留内联图片字节，让「裂图」降级为旧的内联渲染，而不是整轮 Run 失败。
+- **存储**：Read 图片 Blob 在其 Step 上补充 `BlobEdge`，避免 `clear_statistics` 清理 trace 时误回收仍被 Turn 引用的图片。
+- **可观测性**：同步成功后记录一条 `synchronized Read-tool image Blob to Cursor`（路径、字节数、BlobID），同步失败保留内联数据并记录 warn，便于现场定位。
+- **测试**：新增 `server/tests/read_image_blob_sync.rs`：断言图片 Blob 经 `SetBlobArgs` 同步且 Step 保留父边；客户端拒绝同步时保留内联数据、Run 正常结束且模型仍收到图片；同一图片重复读取只同步一次且两个 Step 均保持可达。
+- 版本号升至 0.2.27。
+
 ## 0.2.26 — 2026-12-14
 
 - **新增（Agent Review Magpie 模式）**：控制台可选择 Agent Review 由 Cursor 官方模型或指定 Magpie 模型执行。Magpie 模式下引擎本地服务 `StreamBugBotAgenticSSE`，解析 `StreamBugBotRequest`（diff / 上下文文件 / 指令），调用 Magpie 模型并返回 `BugReports`；输入按 600K 字符预算裁剪，避免超出模型上下文。

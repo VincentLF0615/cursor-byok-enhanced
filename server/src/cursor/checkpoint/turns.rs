@@ -16,6 +16,35 @@ pub(super) struct TurnFrontier {
     pub(super) current: pb::AgentConversationTurnStructure,
 }
 
+/// Blobs the Step references by ID. Read-tool images are stored as separate
+/// Blobs, so without a parent edge trace cleanup could prune an image that a
+/// settled Turn still renders.
+fn step_blob_edges(step: &pb::ConversationStep) -> Vec<BlobEdge> {
+    let Some(pb::conversation_step::Message::ToolCall(call)) = step.message.as_ref() else {
+        return Vec::new();
+    };
+    let Some(pb::tool_call::Tool::ReadToolCall(read)) = call.tool.as_ref() else {
+        return Vec::new();
+    };
+    let Some(pb::read_tool_result::Result::Success(success)) = read
+        .result
+        .as_ref()
+        .and_then(|result| result.result.as_ref())
+    else {
+        return Vec::new();
+    };
+    let Some(pb::read_tool_success::Output::DataBlobId(raw_id)) = success.output.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(child) = BlobId::from_bytes(raw_id) else {
+        return Vec::new();
+    };
+    vec![BlobEdge {
+        child,
+        field_name: "read_tool_result.success.data_blob_id".into(),
+    }]
+}
+
 impl CheckpointBuilder {
     pub(super) async fn project_turns(
         &mut self,
@@ -35,7 +64,7 @@ impl CheckpointBuilder {
         for step in &presentation.steps {
             let mut encoded = Vec::new();
             step.encode(&mut encoded)?;
-            let id = self.sync.persist(&encoded, &[]).await?;
+            let id = self.sync.persist(&encoded, &step_blob_edges(step)).await?;
             turn.current.steps.push(id.as_bytes().to_vec());
         }
         if changed || turn.current_id.is_none() {

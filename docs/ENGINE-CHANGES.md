@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.24**，对应插件 `0.2.67`。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.27**，对应插件 `0.2.74`。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -15,7 +15,7 @@
 | Statsig / 目录 | 后台任务 gate、agent host gate、djb2 十进制、`LocalCatalogOnly`、Auto 隐藏、合并降级 | `cursor/services/analytics.rs`、`cursor/services/model_catalog.rs` |
 | 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
 | MCP 大目录 | 子代理超过 8,000 tokens 时紧凑渲染；投影只保留最新 request-context | `cursor/compile/context.rs`、`model/projection.rs`、`run/engine.rs` |
-| 存储 | 目录原子替换；轻量内存库；端口持久化 | `store/models.rs`、`store/sqlite.rs` |
+| 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边 | `store/models.rs`、`store/sqlite.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
 | Linux | 用户级证书信任判定；vendored OpenSSL | `local_app/ca/mod.rs`、`server/Cargo.toml`、`Cargo.lock` |
 
 ---
@@ -75,7 +75,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.24
+  --version          → 输出 0.2.27
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动
@@ -93,7 +93,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `key` 非空；`model` 必须存在于 `models`；
 - `id` 不得重复；
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
-- 选中模型排在第一位；`display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.24`。
+- 选中模型排在第一位；`display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.27`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才调用 `replace_bridge_models` 原子替换；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。
 
@@ -288,6 +288,19 @@ is_background =
 - `min_connections(1)`、无 idle timeout、无 max lifetime，保证进程生命周期内库与 schema 不消失；
 - 不使用 WAL，journal mode 为 memory；
 - 普通模式保持 WAL、`cache_size=-8192`、`mmap_size=64MiB`。
+
+
+### 6.3 Read 图片 Blob 同步与引用边
+
+**现象**（issue #28）：Agent 通过 `Read` 读取本地图片后，模型能看到图片并作答，但 Cursor 聊天窗口的工具卡片显示裂图。`molten.log` 在 `attachment-blob ... retry=20` 后报 CSP/CORS 拦截。
+
+**机制**：
+
+- 客户端在 `ExecClientMessage` 的 `ReadResult` 中以 `Output::Data(bytes)` 回传图片字节；`forward_completion` 原先只调用 `Store::put_blob` 写入本地 `bridge.db`，随后 `persist_read_image` 把 `ReadToolSuccess.output` 改写为引用式 `DataBlobId`；
+- 该 Blob 从未经 `KvServerMessage::SetBlobArgs` 同步给 Cursor，客户端 `getSessionBlobs` 查不到，`mg-media://media/<session>?src=attachment-blob:<hex>` 渲染失败；
+- 现在图片 Blob 先经 `BlobSynchronizer::persist` 落本地并同步客户端（等 `SetBlobResult`），成功后才改写为 `DataBlobId`；同步失败时保留内联 `Output::Data`，只挂载模型侧图片引用，Run 不受影响；
+- checkpoint 的 Step Blob 在持久化时提取 `DataBlobId` 建立 `BlobEdge`（`read_tool_result.success.data_blob_id`），避免 `clear_statistics` 清理 trace 时误回收仍被 Turn 引用的图片 Blob。
+- 同步成功记录 `synchronized Read-tool image Blob to Cursor`（路径、字节数、BlobID）；已 ack 的 Blob 在进程内去重，同一图片重复读取只发送一次。
 
 ---
 

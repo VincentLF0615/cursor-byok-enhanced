@@ -845,8 +845,34 @@ impl ConversationOutput {
             return Ok(None);
         }
         if let Some(image) = completion.take_read_image() {
-            let blob_id = self.store.put_blob(&image.data, &[]).await?;
-            completion.persist_read_image(&blob_id, &image)?;
+            // The wire result will reference this Blob, so Cursor must hold it
+            // before the step is published; otherwise the tool card renders a
+            // broken image for a Blob only the local store has.
+            match self.blob_sync.persist(&image.data, &[]).await {
+                Ok(blob_id) => {
+                    tracing::info!(
+                        run_id = %self.run.run_id(),
+                        path = %image.path,
+                        bytes = image.data.len(),
+                        blob_id = %blob_id.to_base64(),
+                        "synchronized Read-tool image Blob to Cursor"
+                    );
+                    completion.persist_read_image(&blob_id, &image)?;
+                }
+                Err(error) => {
+                    // Keep the inline bytes on sync failure so the client can
+                    // still render the card, instead of failing the whole Run.
+                    tracing::warn!(
+                        run_id = %self.run.run_id(),
+                        path = %image.path,
+                        bytes = image.data.len(),
+                        %error,
+                        "Read-tool image Blob sync failed; keeping inline image data"
+                    );
+                    let blob_id = self.store.put_blob(&image.data, &[]).await?;
+                    completion.attach_read_image(&blob_id, &image);
+                }
+            }
         }
         let result = completion.result();
         if result.call_id.is_empty() {
