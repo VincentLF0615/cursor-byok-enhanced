@@ -160,7 +160,7 @@ fn history_image_count(history: &agent::ConversationHistory) -> usize {
 
 /// Extracts the append payload in either wire encoding: raw protobuf bytes in
 /// `data_binary` (Cursor 3.29+), or hex in `data` (3.28 and earlier).
-fn payload(request: &ai::BidiAppendRequest) -> Result<Vec<u8>> {
+pub fn payload(request: &ai::BidiAppendRequest) -> Result<Vec<u8>> {
     if !request.data_binary.is_empty() {
         Ok(request.data_binary.clone())
     } else if !request.data.is_empty() {

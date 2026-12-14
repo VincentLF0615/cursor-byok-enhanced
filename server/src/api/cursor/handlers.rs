@@ -6,11 +6,13 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use prost::Message;
 use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
     api::cursor::{
         bidi,
+        bugbot::{self, BugbotRegistry},
         proxy::{self, CursorProxy},
         run_sse,
     },
@@ -21,8 +23,8 @@ use crate::{
             proto::{agent::v1 as agent, aiserver::v1 as ai},
         },
         services::{
-            account, analytics, commit_message, compatibility, entitlement::FreeEntitlementCache,
-            knowledge, model_catalog, server_config, tab,
+            account, analytics, bugbot::AgentReviewConfig, commit_message, compatibility,
+            entitlement::FreeEntitlementCache, knowledge, model_catalog, server_config, tab,
         },
         transport::{TransportParent, TransportRegistry},
     },
@@ -33,7 +35,24 @@ pub fn router(
     registry: TransportRegistry,
     clients: crate::network::NetworkClients,
 ) -> Result<Router> {
-    router_with_upstream(registry, clients, None)
+    router_with_agent_review(registry, clients, AgentReviewConfig::default(), None)
+}
+
+/// Builds the Cursor router with the Agent Review mode selected in the bridge
+/// console. Official mode keeps the review traffic on the Cursor upstream.
+pub fn router_with_agent_review(
+    registry: TransportRegistry,
+    clients: crate::network::NetworkClients,
+    agent_review: AgentReviewConfig,
+    upstream: Option<String>,
+) -> Result<Router> {
+    let proxy = match upstream {
+        Some(upstream) => CursorProxy::with_upstream(clients, upstream),
+        None => CursorProxy::cursor(clients),
+    };
+    let knowledge = knowledge::KnowledgeService::managed()?;
+    let bugbot = BugbotRegistry::new(agent_review);
+    Ok(router_with_proxy(registry, proxy, knowledge, bugbot))
 }
 
 /// Builds the Cursor router, optionally forwarding unrecognized traffic to an
@@ -45,18 +64,14 @@ pub fn router_with_upstream(
     clients: crate::network::NetworkClients,
     upstream: Option<String>,
 ) -> Result<Router> {
-    let proxy = match upstream {
-        Some(upstream) => CursorProxy::with_upstream(clients, upstream),
-        None => CursorProxy::cursor(clients),
-    };
-    let knowledge = knowledge::KnowledgeService::managed()?;
-    Ok(router_with_proxy(registry, proxy, knowledge))
+    router_with_agent_review(registry, clients, AgentReviewConfig::default(), upstream)
 }
 
 fn router_with_proxy(
     registry: TransportRegistry,
     proxy: CursorProxy,
     knowledge_service: knowledge::KnowledgeService,
+    bugbot: BugbotRegistry,
 ) -> Router {
     let web_cache = registry.web_cache().router();
     let free_entitlements = FreeEntitlementCache::default();
@@ -64,6 +79,10 @@ fn router_with_proxy(
         .route("/__byok-api__/healthz", get(health))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
         .route("/aiserver.v1.BidiService/BidiAppend", post(bidi_handler))
+        .route(
+            "/aiserver.v1.AiService/StreamBugBotAgenticSSE",
+            post(bugbot::sse_handler),
+        )
         .route(
             "/aiserver.v1.AiService/AvailableDocs",
             post(compatibility::available_docs),
@@ -179,6 +198,7 @@ fn router_with_proxy(
         .layer(Extension(proxy))
         .layer(Extension(knowledge_service))
         .layer(Extension(free_entitlements))
+        .layer(Extension(bugbot))
         .with_state(registry)
         .merge(web_cache)
 }
@@ -244,6 +264,7 @@ async fn run_sse_handler(
 async fn bidi_handler(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
+    Extension(bugbot): Extension<BugbotRegistry>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
@@ -253,17 +274,35 @@ async fn bidi_handler(
         Err(error) => {
             // Agent Review (bugbot) opens its session with a BidiAppend whose
             // payload is a StreamBugBotAgenticClientMessage, not the
-            // AgentClientMessage this server decodes for Run sessions. Those
-            // sessions belong to the Cursor upstream: forward the append
-            // untouched instead of failing it with a 400, which left the
-            // paired SSE stream waiting for a start that never arrived
+            // AgentClientMessage this server decodes for Run sessions. In
+            // Magpie mode the matching local session takes it; otherwise the
+            // append is forwarded untouched to the Cursor upstream, because a
+            // local rejection leaves the paired SSE stream waiting forever
             // (issue #26).
             let request_id = request
                 .request_id
                 .as_ref()
                 .map(|id| id.request_id.as_str())
                 .unwrap_or("");
-            if request_id.is_empty() || !bidi::carries_foreign_payload(&request) {
+            if request_id.is_empty() {
+                return Err(error);
+            }
+            if bugbot.local() {
+                if let Ok(payload) = bidi::payload(&request) {
+                    if let Ok(message) =
+                        ai::StreamBugBotAgenticClientMessage::decode(payload.as_slice())
+                    {
+                        if bugbot.deliver(request_id, message) {
+                            tracing::info!(
+                                request_id,
+                                "bidi append routed to local Agent Review session"
+                            );
+                            return Ok(accepted_response());
+                        }
+                    }
+                }
+            }
+            if !bidi::carries_foreign_payload(&request) {
                 // Empty or malformed appends stay local client errors; only a
                 // payload that belongs to another protocol is forwarded.
                 return Err(error);

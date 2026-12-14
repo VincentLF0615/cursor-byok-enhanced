@@ -26,7 +26,7 @@ struct Connection {
     models: Vec<BridgeModel>,
     // Agent Review mode selected in the bridge console. Absent means official:
     // the plugin never changes review behaviour until the user opts in.
-    #[serde(default)]
+    #[serde(default, rename = "agentReview")]
     agent_review: Option<cursor_server::cursor::services::bugbot::AgentReviewConfig>,
 }
 #[derive(Deserialize)]
@@ -205,7 +205,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 额外路由。
     let merge_official_models =
         std::env::var("CURSOR_BRIDGE_OFFICIAL_MODELS").as_deref() == Ok("1");
-    let mut router = api::router(registry.clone(), clients)?;
+    let mut router = api::router_with_agent_review(
+        registry.clone(),
+        clients,
+        agent_review.clone(),
+        None,
+    )?;
     if !merge_official_models {
         router = router.layer(axum::Extension(
             cursor_server::cursor::services::model_catalog::LocalCatalogOnly,

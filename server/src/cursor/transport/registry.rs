@@ -39,6 +39,7 @@ struct RegistryInner {
     web_cache: WebCache,
     plugins: Option<PluginRegistry>,
     conversations: ConversationRegistry,
+    provider: Arc<dyn Provider>,
 }
 
 #[derive(Clone)]
@@ -119,7 +120,7 @@ impl TransportRegistry {
                 traces: CursorTraceService::new(store.clone()),
                 conversations: ConversationRegistry::new(
                     store.clone(),
-                    provider,
+                    provider.clone(),
                     compiler,
                     web_cache.clone(),
                     local_rules_dir,
@@ -127,12 +128,19 @@ impl TransportRegistry {
                 store,
                 web_cache,
                 plugins,
+                provider,
             }),
         }
     }
 
     pub fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    /// The provider shared with conversation runs; Agent Review reuses it for
+    /// its local review loop.
+    pub fn provider(&self) -> Arc<dyn Provider> {
+        self.inner.provider.clone()
     }
 
     pub fn trace(

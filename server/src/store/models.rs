@@ -73,6 +73,18 @@ impl Store {
             .transpose()
     }
 
+    /// Looks a model up by its Magpie catalogue id. The provider routes by
+    /// model hash while Agent Review names its model by catalogue id.
+    pub async fn model_by_id(&self, model_id: &str) -> Result<Option<ModelConfig>> {
+        let query = format!("SELECT {MODEL_COLUMNS} FROM model_configs WHERE model_id = ? LIMIT 1");
+        sqlx::query(&query)
+            .bind(model_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(model_from_row)
+            .transpose()
+    }
+
     pub async fn create_model(&self, input: &ModelConfigInput) -> Result<ModelConfig> {
         let mut models = self.create_models(std::slice::from_ref(input)).await?;
         Ok(models.remove(0))
