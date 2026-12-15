@@ -20,11 +20,10 @@ const MODEL_COLUMNS: &str = r#"
 "#;
 
 impl Store {
-    /// Replace the catalogue in the dedicated bridge database atomically.
+    /// Replace the catalogue in the dedicated bridge database atomically. An
+    /// empty slice is valid: the bridge starts in standby before Magpie has
+    /// any provider model, and later hot-loads the catalogue.
     pub async fn replace_bridge_models(&self, inputs: &[ModelConfigInput]) -> Result<()> {
-        if inputs.is_empty() {
-            return Err(Error::Config("empty bridge catalogue".into()));
-        }
         let mut hashes = HashSet::new();
         let mut normalized = Vec::new();
         for input in inputs {

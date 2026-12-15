@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.35 — 2026-12-16
+
+- **新增（无模型待机启动）**：桥接引擎允许空的模型目录与空的选中模型。此前 `catalogue()` 要求 `model` 必须存在于非空 `models` 中，`replace_bridge_models` 也拒绝空目录，用户首次安装尚未在 Magpie 配置供应商模型时引擎无法启动。现在空目录是合法待机状态（`default_model_hash` 为空、模型表清空），代理仍正常就绪；Magpie 后续写入模型目录后引擎按既有 2 秒热更新自动加载，无需重启。
+- **默认模型哈希**：`set_bridge_default_model_hash` 改为接受 `Option<&str>`，空值删除既有哈希；选中模型为空时回退目录第一行（空目录时默认模型为空）。
+- **测试**：新增空目录待机、空选中模型保留目录、非空选中模型仍拒绝、默认哈希设置/清除与空目录替换用例；`cargo test -p cursor-server`（NO_PROXY 本地回环）与严格 clippy 通过；实机验证空目录启动 `ready models=0` → 写入模型 `catalogue models=2` → 清空 `catalogue models=0`。
+- 版本号升至 0.2.35。
+
 ## 0.2.34 — 2026-12-15
 
 - **修复（子代理指定不同模型时没有推理强度）**：父代理 Opus（1M Max Fast）并把 Explore/Task 子代理模型设为 Sonnet（1M Max Fast）时，子代理请求 `group/sonnet` 的 `reasoning_effort` 为空、`fast=0`，Magpie 日志没有「推理强度」行。0.2.33 的继承只覆盖「子代理与父代理同模型」，跨模型时无参数可继承。

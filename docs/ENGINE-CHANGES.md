@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.34**，对应插件 `0.2.82`。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.35**，对应插件 `0.2.84`。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -91,29 +91,29 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.27
+  --version          → 输出 0.2.35
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
-  CONNECTION.json    → 正常启动
+  CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
 环境：
   CURSOR_BYOK_DATA_DIR 必填、绝对路径
 ```
 
-启动流程：校验目录 → 读取并校验 connection.json → 建立 Store（默认文件库 / 轻量内存库）→ 写入默认模型哈希并原子替换模型目录 → 构建 provider / plugin / transport registry → 启动后端 axum 服务（`127.0.0.1:0`）→ 启动本地 TLS 代理 → stdout 输出就绪事件。
+启动流程：校验目录（允许空目录待机）→ 读取并校验 connection.json → 建立 Store（默认文件库 / 轻量内存库）→ 写入或清除默认模型哈希并原子替换模型目录 → 构建 provider / plugin / transport registry → 启动后端 axum 服务（`127.0.0.1:0`）→ 启动本地 TLS 代理 → stdout 输出就绪事件。
 
 ### 2.2 目录校验与热更新
 
 `catalogue()` 的校验：
 
 - `gateway` 必须是 `http://` 且 host 为 `127.0.0.1` / `localhost` / `[::1]`，不带用户名、密码、query、fragment；
-- `key` 非空；`model` 必须存在于 `models`；
+- `key` 非空；`models` 可为空数组（无供应商模型时的待机状态）；`model` 可为空，非空时必须存在于 `models`；
 - `id` 不得重复；
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
-- 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.32`。
+- 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.35`。
 
-运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。
+运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
 ### 2.3 生命周期
 

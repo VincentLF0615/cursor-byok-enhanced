@@ -22,7 +22,12 @@ use tokio_util::sync::CancellationToken;
 struct Connection {
     gateway: String,
     key: String,
+    // An empty model/catalogue is a valid standby state: the bridge starts
+    // before the user has configured any provider model in Magpie and hot
+    // loads the catalogue once Magpie writes it.
+    #[serde(default)]
     model: String,
+    #[serde(default)]
     models: Vec<BridgeModel>,
     // Agent Review mode selected in the bridge console. Absent means official:
     // the plugin never changes review behaviour until the user opts in.
@@ -58,8 +63,9 @@ struct BridgeCatalogue {
     /// Hash of the model selected in Magpie (connection.json `model`). It is
     /// kept as the explicit default model for Cursor/CLI, while the catalogue
     /// order itself follows the supervisor's modelOrder instead of forcing the
-    /// selected model to the front of the picker.
-    default_model_hash: String,
+    /// selected model to the front of the picker. `None` means standby with no
+    /// selected model (for example before any provider model exists).
+    default_model_hash: Option<String>,
 }
 
 fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>> {
@@ -74,8 +80,8 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
     {
         return Err("only a loopback Magpie gateway is supported".into());
     }
-    if c.key.trim().is_empty() || !c.models.iter().any(|m| m.id == c.model) {
-        return Err("missing gateway key or selected model".into());
+    if c.key.trim().is_empty() {
+        return Err("missing gateway key".into());
     }
     let models = c.models;
     let mut seen = std::collections::HashSet::new();
@@ -101,7 +107,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
                 "context_window_tokens":m.context.filter(|v| *v > 0),
-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.34"}
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.35"}
             });
             if let Some(endpoint) = openai_endpoint {
                 value["openai_endpoint"] = json!(endpoint);
@@ -114,11 +120,15 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
             Ok(serde_json::from_value(value)?)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let selected = inputs
-        .iter()
-        .find(|input| input.model_id == c.model)
-        .ok_or("selected model missing from catalogue")?;
-    let default_model_hash = cursor_server::model::model_hash(selected)?;
+    let default_model_hash = if c.model.trim().is_empty() {
+        None
+    } else {
+        let selected = inputs
+            .iter()
+            .find(|input| input.model_id == c.model)
+            .ok_or("selected model missing from catalogue")?;
+        Some(cursor_server::model::model_hash(selected)?)
+    };
     Ok(BridgeCatalogue {
         inputs,
         default_model_hash,
@@ -151,11 +161,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.34");
+        println!("0.2.35");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.34\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.35\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -190,7 +200,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Store::connect(&format!("sqlite://{}", root.join("bridge.db").display())).await?
     };
     store
-        .set_bridge_default_model_hash(&default_model_hash)
+        .set_bridge_default_model_hash(default_model_hash.as_deref())
         .await?;
     store.replace_bridge_models(&inputs).await?;
     if lite {
@@ -290,7 +300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(next) if next != contents => match catalogue(&next) {
                         Ok(BridgeCatalogue { inputs, default_model_hash }) => {
                             let default_saved = store
-                                .set_bridge_default_model_hash(&default_model_hash)
+                                .set_bridge_default_model_hash(default_model_hash.as_deref())
                                 .await
                                 .is_ok();
                             if default_saved && store.replace_bridge_models(&inputs).await.is_ok() {
@@ -326,7 +336,7 @@ mod tests {
         assert_eq!(parsed.inputs[1].model_id, "p/b");
         assert_eq!(
             parsed.default_model_hash,
-            cursor_server::model::model_hash(&parsed.inputs[1]).unwrap()
+            Some(cursor_server::model::model_hash(&parsed.inputs[1]).unwrap())
         );
         assert_eq!(parsed.inputs[0].context_window_tokens, Some(200000));
         assert_eq!(parsed.inputs[0].base_url, "http://127.0.0.1:3425/v1");
@@ -352,6 +362,33 @@ mod tests {
         let normalized = cursor_server::model::normalize_model_input(&parsed.inputs[0]).unwrap();
         assert_eq!(normalized.openai_endpoint, OPENAI_RESPONSES_ENDPOINT);
         assert_eq!(normalized.anthropic_thinking_effort, None);
+    }
+
+    #[test]
+    fn empty_catalogue_is_a_valid_standby_state() {
+        let mut c = config();
+        c["model"] = json!("");
+        c["models"] = json!([]);
+        let parsed = catalogue(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert!(parsed.inputs.is_empty());
+        assert_eq!(parsed.default_model_hash, None);
+    }
+
+    #[test]
+    fn catalogue_without_selected_model_keeps_models_and_no_default() {
+        let mut c = config();
+        c["model"] = json!("");
+        let parsed = catalogue(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(parsed.inputs.len(), 2);
+        assert_eq!(parsed.default_model_hash, None);
+    }
+
+    #[test]
+    fn selected_model_outside_an_empty_catalogue_is_rejected() {
+        let mut c = config();
+        c["model"] = json!("p/b");
+        c["models"] = json!([]);
+        assert!(catalogue(&serde_json::to_vec(&c).unwrap()).is_err());
     }
 
     #[test]
@@ -385,6 +422,18 @@ mod tests {
         assert_eq!(store.models().await.unwrap().len(), 2);
         store.replace_bridge_models(&inputs[..1]).await.unwrap();
         assert_eq!(store.models().await.unwrap().len(), 1);
+        store
+            .set_bridge_default_model_hash(Some("selected-hash"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.bridge_default_model_hash().await.unwrap().as_deref(),
+            Some("selected-hash")
+        );
+        store.set_bridge_default_model_hash(None).await.unwrap();
+        assert_eq!(store.bridge_default_model_hash().await.unwrap(), None);
+        store.replace_bridge_models(&[]).await.unwrap();
+        assert!(store.models().await.unwrap().is_empty());
     }
     #[tokio::test]
     async fn lite_store_keeps_its_schema_in_shared_memory() {
