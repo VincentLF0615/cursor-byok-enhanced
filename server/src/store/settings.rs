@@ -14,6 +14,10 @@ const COMMIT_SETTINGS_KEY: &str = "commit_settings";
 const CURSOR_TAKEOVER_ENABLED_KEY: &str = "cursor_takeover_enabled";
 const PRICING_SETTINGS_KEY: &str = "token_pricing";
 const EXTERNAL_API_SETTINGS_KEY: &str = "external_api";
+// Hash of the model selected by the bridge connection. It stays the explicit
+// default model even when the catalogue order comes from the console's
+// modelOrder instead of pinning the selected model to the first row.
+const BRIDGE_DEFAULT_MODEL_HASH_KEY: &str = "bridge_default_model_hash";
 
 /// Embedded default system prompts for commit message generation.
 pub const DEFAULT_COMMIT_PROMPT_ZH_CN: &str = include_str!("../../prompt/cursor/commit/zh-CN.md");
@@ -529,6 +533,35 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(settings)
+    }
+
+    /// Selected model hash for the headless bridge. `None` when absent (for
+    /// example the desktop app, which has no connection.json selection) so
+    /// callers fall back to the first catalogue row.
+    pub async fn bridge_default_model_hash(&self) -> Result<Option<String>> {
+        let value = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM service_settings WHERE setting_key = ?",
+        )
+        .bind(BRIDGE_DEFAULT_MODEL_HASH_KEY)
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub async fn set_bridge_default_model_hash(&self, model_hash: &str) -> Result<()> {
+        let value_json = serde_json::to_string(model_hash)?;
+        let _write = self.writes.lock().await;
+        sqlx::query(
+            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(BRIDGE_DEFAULT_MODEL_HASH_KEY)
+        .bind(value_json)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 

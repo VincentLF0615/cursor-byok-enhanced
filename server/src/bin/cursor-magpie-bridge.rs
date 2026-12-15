@@ -53,7 +53,16 @@ fn short_name(name: &str, id: &str) -> String {
         .to_string()
 }
 
-fn catalogue(bytes: &[u8]) -> Result<Vec<ModelConfigInput>, Box<dyn std::error::Error>> {
+struct BridgeCatalogue {
+    inputs: Vec<ModelConfigInput>,
+    /// Hash of the model selected in Magpie (connection.json `model`). It is
+    /// kept as the explicit default model for Cursor/CLI, while the catalogue
+    /// order itself follows the supervisor's modelOrder instead of forcing the
+    /// selected model to the front of the picker.
+    default_model_hash: String,
+}
+
+fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>> {
     let c: Connection = serde_json::from_slice(bytes)?;
     let url = url::Url::parse(&c.gateway)?;
     if url.scheme() != "http"
@@ -68,38 +77,52 @@ fn catalogue(bytes: &[u8]) -> Result<Vec<ModelConfigInput>, Box<dyn std::error::
     if c.key.trim().is_empty() || !c.models.iter().any(|m| m.id == c.model) {
         return Err("missing gateway key or selected model".into());
     }
-    let mut models = c.models;
-    models.sort_by_key(|m| m.id != c.model);
+    let models = c.models;
     let mut seen = std::collections::HashSet::new();
-    models.into_iter().enumerate().map(|(i,m)| {
-        if !seen.insert(m.id.clone()) { return Err("duplicate model id".into()); }
-        // Map the user-selected per-model endpoint onto the engine's model
-        // config. Unset keeps the historical default (openai + /v1/responses),
-        // so existing installs behave exactly as before until a format is chosen.
-        let (model_type, openai_endpoint) = match m.endpoint.trim() {
-            "" => ("openai", None),
-            "chat" => ("openai", Some("/v1/chat/completions")),
-            "responses" => ("openai", Some("/v1/responses")),
-            "anthropic" => ("anthropic", None),
-            other => return Err(format!("unsupported model endpoint: {other}").into()),
-        };
-        let mut value = json!({
-            "sort_order": i, "display_name": short_name(&m.name, &m.id),
-            "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
-            "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
-            "context_window_tokens":m.context.filter(|v| *v > 0),
-            "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.31"}
-        });
-        if let Some(endpoint) = openai_endpoint {
-            value["openai_endpoint"] = json!(endpoint);
-        }
-        if m.endpoint.trim() == "anthropic" {
-            // Do not inherit the desktop app's xhigh thinking default: the
-            // bridge must only forward what the Cursor request asked for.
-            value["anthropic_thinking_effort"] = json!("none");
-        }
-        Ok(serde_json::from_value(value)?)
-    }).collect()
+    let inputs = models
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| -> Result<ModelConfigInput, Box<dyn std::error::Error>> {
+            if !seen.insert(m.id.clone()) {
+                return Err("duplicate model id".into());
+            }
+            // Map the user-selected per-model endpoint onto the engine's model
+            // config. Unset keeps the historical default (openai + /v1/responses),
+            // so existing installs behave exactly as before until a format is chosen.
+            let (model_type, openai_endpoint) = match m.endpoint.trim() {
+                "" => ("openai", None),
+                "chat" => ("openai", Some("/v1/chat/completions")),
+                "responses" => ("openai", Some("/v1/responses")),
+                "anthropic" => ("anthropic", None),
+                other => return Err(format!("unsupported model endpoint: {other}").into()),
+            };
+            let mut value = json!({
+                "sort_order": i, "display_name": short_name(&m.name, &m.id),
+                "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
+                "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
+                "context_window_tokens":m.context.filter(|v| *v > 0),
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.32"}
+            });
+            if let Some(endpoint) = openai_endpoint {
+                value["openai_endpoint"] = json!(endpoint);
+            }
+            if m.endpoint.trim() == "anthropic" {
+                // Do not inherit the desktop app's xhigh thinking default: the
+                // bridge must only forward what the Cursor request asked for.
+                value["anthropic_thinking_effort"] = json!("none");
+            }
+            Ok(serde_json::from_value(value)?)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let selected = inputs
+        .iter()
+        .find(|input| input.model_id == c.model)
+        .ok_or("selected model missing from catalogue")?;
+    let default_model_hash = cursor_server::model::model_hash(selected)?;
+    Ok(BridgeCatalogue {
+        inputs,
+        default_model_hash,
+    })
 }
 
 /// Diagnostics go to stderr: stdout carries the ready event the supervisor
@@ -128,11 +151,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.31");
+        println!("0.2.32");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.31\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.32\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -153,7 +176,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|connection| connection.agent_review)
         .unwrap_or_default();
-    let inputs = catalogue(&contents)?;
+    let BridgeCatalogue {
+        inputs,
+        default_model_hash,
+    } = catalogue(&contents)?;
     let root = config::managed_data_dir()?;
     // Lite mode keeps SQLite in process memory. Request forwarding, runs and
     // tool rounds keep working, but nothing is written to data/bridge.db.
@@ -163,6 +189,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Store::connect(&format!("sqlite://{}", root.join("bridge.db").display())).await?
     };
+    store
+        .set_bridge_default_model_hash(&default_model_hash)
+        .await?;
     store.replace_bridge_models(&inputs).await?;
     if lite {
         // The in-memory database cannot remember the port across restarts, but
@@ -259,8 +288,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if server.is_finished() { break; }
                 match tokio::fs::read(&path).await {
                     Ok(next) if next != contents => match catalogue(&next) {
-                        Ok(inputs) => {
-                            if store.replace_bridge_models(&inputs).await.is_ok() {
+                        Ok(BridgeCatalogue { inputs, default_model_hash }) => {
+                            let default_saved = store
+                                .set_bridge_default_model_hash(&default_model_hash)
+                                .await
+                                .is_ok();
+                            if default_saved && store.replace_bridge_models(&inputs).await.is_ok() {
                                 contents = next;
                                 println!("{}",json!({"event":"catalogue","models":inputs.len()}));
                             } else { eprintln!("catalogue update failed; retaining last complete catalogue"); }
@@ -287,28 +320,36 @@ mod tests {
         json!({"gateway":"http://127.0.0.1:3425/v1","key":"test-only","model":"p/b","models":[{"id":"p/a","name":"A","context":200000},{"id":"p/b","name":"B"}]})
     }
     #[test]
-    fn selected_model_first_and_route_preserved() {
-        let models = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
-        assert_eq!(models[0].model_id, "p/b");
-        assert_eq!(models[1].context_window_tokens, Some(200000));
-        assert_eq!(models[0].base_url, "http://127.0.0.1:3425/v1");
-        assert_eq!(models[0].api_key, "test-only");
+    fn catalogue_preserves_order_and_marks_selected_model_as_default() {
+        let parsed = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
+        assert_eq!(parsed.inputs[0].model_id, "p/a");
+        assert_eq!(parsed.inputs[1].model_id, "p/b");
+        assert_eq!(
+            parsed.default_model_hash,
+            cursor_server::model::model_hash(&parsed.inputs[1]).unwrap()
+        );
+        assert_eq!(parsed.inputs[0].context_window_tokens, Some(200000));
+        assert_eq!(parsed.inputs[0].base_url, "http://127.0.0.1:3425/v1");
+        assert_eq!(parsed.inputs[0].api_key, "test-only");
     }
     #[test]
     fn anthropic_endpoint_opts_out_of_the_xhigh_default() {
         let mut c = config();
         c["model"] = json!("p/a");
         c["models"] = json!([{"id": "p/a", "name": "A", "endpoint": "anthropic"}]);
-        let models = catalogue(&serde_json::to_vec(&c).unwrap()).unwrap();
-        assert_eq!(models[0].model_type, ModelType::Anthropic);
-        assert_eq!(models[0].anthropic_thinking_effort.as_deref(), Some("none"));
+        let parsed = catalogue(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(parsed.inputs[0].model_type, ModelType::Anthropic);
+        assert_eq!(
+            parsed.inputs[0].anthropic_thinking_effort.as_deref(),
+            Some("none")
+        );
     }
 
     #[test]
     fn unset_endpoint_keeps_the_existing_defaults() {
-        let models = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
-        assert_eq!(models[0].model_type, ModelType::OpenAi);
-        let normalized = cursor_server::model::normalize_model_input(&models[0]).unwrap();
+        let parsed = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
+        assert_eq!(parsed.inputs[0].model_type, ModelType::OpenAi);
+        let normalized = cursor_server::model::normalize_model_input(&parsed.inputs[0]).unwrap();
         assert_eq!(normalized.openai_endpoint, OPENAI_RESPONSES_ENDPOINT);
         assert_eq!(normalized.anthropic_thinking_effort, None);
     }
@@ -331,7 +372,9 @@ mod tests {
         ))
         .await
         .unwrap();
-        let inputs = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
+        let inputs = catalogue(&serde_json::to_vec(&config()).unwrap())
+            .unwrap()
+            .inputs;
         store.replace_bridge_models(&inputs).await.unwrap();
         let duplicate = vec![inputs[0].clone(), inputs[0].clone()];
         assert!(store.replace_bridge_models(&duplicate).await.is_err());
@@ -346,7 +389,9 @@ mod tests {
     #[tokio::test]
     async fn lite_store_keeps_its_schema_in_shared_memory() {
         let store = Store::connect_lite().await.unwrap();
-        let inputs = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
+        let inputs = catalogue(&serde_json::to_vec(&config()).unwrap())
+            .unwrap()
+            .inputs;
         store.replace_bridge_models(&inputs).await.unwrap();
         // Two concurrent queries may use different pool connections; both must
         // see the same in-memory database and its migrated schema.

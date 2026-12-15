@@ -357,9 +357,10 @@ pub async fn default_model_for_cli(
 ) -> Result<Response<Body>> {
     let models = registry.store().models().await?;
     let plugin_models = configured_plugin_models(&registry).await;
+    let default_hash = registry.store().bridge_default_model_hash().await?;
     Ok(local_response(
         agent::GetDefaultModelForCliResponse {
-            model: default_model_details(&models, &plugin_models),
+            model: default_model_details(&models, &plugin_models, default_hash.as_deref()),
         }
         .encode_to_vec(),
     ))
@@ -368,8 +369,9 @@ pub async fn default_model_for_cli(
 pub async fn default_model(State(registry): State<TransportRegistry>) -> Result<Response<Body>> {
     let models = registry.store().models().await?;
     let plugin_models = configured_plugin_models(&registry).await;
+    let default_hash = registry.store().bridge_default_model_hash().await?;
     Ok(local_response(
-        default_model_response(&models, &plugin_models).encode_to_vec(),
+        default_model_response(&models, &plugin_models, default_hash.as_deref()).encode_to_vec(),
     ))
 }
 
@@ -390,12 +392,24 @@ async fn configured_plugin_models(registry: &TransportRegistry) -> Vec<PluginMod
     }
 }
 
+/// The selected model (bridge default hash) wins the default-model lookup
+/// even when the catalogue order puts another model first; unknown hashes or a
+/// missing selection keep the historical first-row fallback.
+fn pick_default_model<'a>(
+    models: &'a [ModelConfig],
+    default_hash: Option<&str>,
+) -> Option<&'a ModelConfig> {
+    default_hash
+        .and_then(|hash| models.iter().find(|model| model.model_hash == hash))
+        .or_else(|| models.first())
+}
+
 fn default_model_details(
     models: &[ModelConfig],
     plugin_models: &[PluginModelDescriptor],
+    default_hash: Option<&str>,
 ) -> Option<agent::ModelDetails> {
-    models
-        .first()
+    pick_default_model(models, default_hash)
         .map(usable_model)
         .or_else(|| plugin_models.first().map(usable_plugin_model))
 }
@@ -403,9 +417,9 @@ fn default_model_details(
 fn default_model_id<'a>(
     models: &'a [ModelConfig],
     plugin_models: &'a [PluginModelDescriptor],
+    default_hash: Option<&str>,
 ) -> &'a str {
-    models
-        .first()
+    pick_default_model(models, default_hash)
         .map(|model| model.model_hash.as_str())
         .or_else(|| plugin_models.first().map(|model| model.id.as_str()))
         .unwrap_or_default()
@@ -414,8 +428,9 @@ fn default_model_id<'a>(
 fn default_model_response(
     models: &[ModelConfig],
     plugin_models: &[PluginModelDescriptor],
+    default_hash: Option<&str>,
 ) -> DefaultModelResponse {
-    let model = default_model_id(models, plugin_models).to_owned();
+    let model = default_model_id(models, plugin_models, default_hash).to_owned();
     DefaultModelResponse {
         thinking_model: model.clone(),
         model,
@@ -927,10 +942,10 @@ mod tests {
     #[test]
     fn cli_default_responses_use_the_local_model_hash() {
         let models = vec![model()];
-        let details = default_model_details(&models, &[]).expect("default model");
+        let details = default_model_details(&models, &[], None).expect("default model");
         assert_eq!(details.model_id, "local-model-hash");
 
-        let response = default_model_response(&models, &[]);
+        let response = default_model_response(&models, &[], None);
         assert_eq!(response.model, "local-model-hash");
         assert_eq!(response.thinking_model, "local-model-hash");
 
@@ -939,6 +954,24 @@ mod tests {
             nudge.models_with_no_default_switch,
             vec!["local-model-hash"]
         );
+    }
+
+    #[test]
+    fn selected_model_hash_wins_the_default_lookup_over_catalogue_order() {
+        let mut first = model();
+        first.model_hash = "first-hash".into();
+        let mut second = model();
+        second.model_hash = "second-hash".into();
+        second.display_name = "Second Model".into();
+        let models = vec![first, second];
+        let details = default_model_details(&models, &[], Some("second-hash"))
+            .expect("selected default model");
+        assert_eq!(details.model_id, "second-hash");
+        let response = default_model_response(&models, &[], Some("second-hash"));
+        assert_eq!(response.model, "second-hash");
+        // A stale or unknown hash must not break the catalogue.
+        let response = default_model_response(&models, &[], Some("missing-hash"));
+        assert_eq!(response.model, "first-hash");
     }
     #[tokio::test]
     async fn bridge_catalogue_excludes_subscription_models_without_polling_upstream() {

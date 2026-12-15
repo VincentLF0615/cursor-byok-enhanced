@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.32 — 2026-12-15
+
+- **修复（控制台排序不生效）**：桥接引擎此前在解析 `connection.json` 时按 `m.id != c.model` 把当前选中模型强制排到目录第 0 位，导致控制台 `modelOrder` 调整的顺序在 Grok Build（Cursor）里总被选中模型抢占第一。现在 `catalogue()` 保留 `effective.json` 的模型顺序（即控制台 `modelOrder`）；选中模型改由 `bridge_default_model_hash` 设置单独记录，`GetDefaultModel` / `GetDefaultModelForCli` 优先返回该模型，哈希缺失或失效时回退第一行，保持新会话默认模型行为不变。
+- **热更新**：引擎每 2 秒重读连接文件时同时更新默认模型哈希与模型目录，选中模型切换后无需重启。
+- **测试**：新增强调顺序保留 + 默认模型哈希，以及默认模型查询优先选中模型、未知哈希回退第一行的用例；`cargo test -p cursor-server` 210 项及集成测试全部通过，严格 clippy 无警告。
+- 版本号升至 0.2.32。
+
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
