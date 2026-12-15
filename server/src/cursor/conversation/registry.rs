@@ -1,7 +1,7 @@
 //! Maps conversation IDs to active conversation runtimes.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::{
     cursor::{prompting::PromptCompiler, transport::TransportHandle},
-    model::{ConversationId, RunId},
+    model::{ConversationId, ModelSpec, RunId},
     provider::Provider,
     run::{CommandResult, RunHandle},
     search::WebCache,
@@ -41,6 +41,39 @@ pub(crate) struct ConversationDependencies {
     pub local_rules_dir: Option<std::path::PathBuf>,
 }
 
+/// How many recent request model snapshots are kept for subagent runs that
+/// inherit their parent's selected model parameters.
+const REQUEST_MODEL_CAPACITY: usize = 256;
+
+struct RequestModels {
+    models: HashMap<String, ModelSpec>,
+    order: VecDeque<String>,
+}
+
+impl RequestModels {
+    fn new() -> Self {
+        Self {
+            models: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn remember(&mut self, request_id: &str, model: ModelSpec) {
+        if !self.models.contains_key(request_id) {
+            self.order.push_back(request_id.to_owned());
+        }
+        self.models.insert(request_id.to_owned(), model);
+        while self.models.len() > REQUEST_MODEL_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if oldest != request_id {
+                self.models.remove(&oldest);
+            }
+        }
+    }
+}
+
 struct RegistryInner {
     current: Mutex<HashMap<ConversationId, ActiveRun>>,
     pending: Mutex<HashMap<ConversationId, PendingMessages>>,
@@ -55,6 +88,11 @@ struct RegistryInner {
     /// conversation and tool call id. Recorded only after the notification was
     /// accepted, so a rejected batch never blocks the corrected retry.
     background_completions: Mutex<HashMap<String, Instant>>,
+    /// Request id -> resolved model. Cursor resolves a Task subagent's model
+    /// to the bare parent model id, so the subagent request carries no
+    /// reasoning effort, fast flag or context. The parent request's model
+    /// selection is kept here for the subagent to inherit.
+    request_models: Mutex<RequestModels>,
     changed: Notify,
     pub dependencies: ConversationDependencies,
 }
@@ -80,6 +118,7 @@ impl ConversationRegistry {
                 background_subagents: Mutex::new(HashMap::new()),
                 transports: Mutex::new(HashMap::new()),
                 background_completions: Mutex::new(HashMap::new()),
+                request_models: Mutex::new(RequestModels::new()),
                 changed: Notify::new(),
                 dependencies: ConversationDependencies {
                     store,
@@ -154,6 +193,27 @@ impl ConversationRegistry {
             .lock()
             .await
             .insert(handle.request_id().to_owned(), handle);
+    }
+
+    /// Keeps the model a Cursor request resolved to so its Task subagent runs
+    /// (which reference this request as their parent) can inherit the
+    /// selected reasoning effort, fast flag and context window.
+    pub(crate) async fn remember_request_model(&self, request_id: &str, model: ModelSpec) {
+        self.inner
+            .request_models
+            .lock()
+            .await
+            .remember(request_id, model);
+    }
+
+    pub(crate) async fn request_model(&self, request_id: &str) -> Option<ModelSpec> {
+        self.inner
+            .request_models
+            .lock()
+            .await
+            .models
+            .get(request_id)
+            .cloned()
     }
 
     pub(crate) async fn unregister_transport(&self, request_id: &str) {
@@ -322,5 +382,47 @@ impl ConversationRegistry {
         for active in current.into_values() {
             active.handle.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ReasoningSpec;
+
+    fn model(effort: &str) -> ModelSpec {
+        let mut spec = ModelSpec::new("model-id");
+        spec.reasoning = ReasoningSpec {
+            enabled: true,
+            effort: Some(effort.into()),
+        };
+        spec
+    }
+
+    #[test]
+    fn request_models_keep_the_latest_snapshots() {
+        let mut models = RequestModels::new();
+        models.remember("parent", model("max"));
+        assert_eq!(
+            models
+                .models
+                .get("parent")
+                .and_then(|model| model.reasoning.effort.as_deref()),
+            Some("max")
+        );
+        models.remember("parent", model("high"));
+        assert_eq!(models.models.len(), 1);
+        assert_eq!(
+            models
+                .models
+                .get("parent")
+                .and_then(|model| model.reasoning.effort.as_deref()),
+            Some("high")
+        );
+        for index in 0..REQUEST_MODEL_CAPACITY {
+            models.remember(&format!("req-{index}"), model("max"));
+        }
+        assert_eq!(models.models.len(), REQUEST_MODEL_CAPACITY);
+        assert!(!models.models.contains_key("parent"));
     }
 }

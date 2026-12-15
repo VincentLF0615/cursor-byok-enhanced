@@ -365,3 +365,64 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn task_call(arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            index: 0,
+            call_id: "call-1".into(),
+            model_call_id: "model-call".into(),
+            name: "Task".into(),
+            arguments_text: String::new(),
+            arguments,
+            argument_error: None,
+        }
+    }
+
+    #[test]
+    fn prepare_call_injects_the_default_model() {
+        let context = ExecContext {
+            default_subagent_model: "c4ae851b83ea7bb7".into(),
+            ..ExecContext::default()
+        };
+        let prepared = context
+            .prepare_call(&task_call(json!({
+                "description": "调研",
+                "prompt": "只读调研",
+                "subagent_type": "generalPurpose"
+            })))
+            .expect("Task call");
+        assert_eq!(prepared.arguments["model"], json!("c4ae851b83ea7bb7"));
+    }
+
+    #[test]
+    fn prepare_call_prefers_an_explicit_model_over_inherit() {
+        let context = ExecContext {
+            default_subagent_model: "c4ae851b83ea7bb7".into(),
+            ..ExecContext::default()
+        };
+        let explicit = context
+            .prepare_call(&task_call(json!({
+                "description": "调研",
+                "prompt": "只读调研",
+                "model": "claude-opus-5-thinking-high"
+            })))
+            .expect("Task call");
+        assert_eq!(
+            explicit.arguments["model"],
+            json!("claude-opus-5-thinking-high")
+        );
+        let inherit = context
+            .prepare_call(&task_call(json!({
+                "description": "调研",
+                "prompt": "只读调研",
+                "model": "inherit"
+            })))
+            .expect("Task call");
+        assert_eq!(inherit.arguments["model"], json!("c4ae851b83ea7bb7"));
+    }
+}

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.33 — 2026-12-15
+
+- **修复（Task / Multitask 子代理没有推理强度）**：Real-machine 对比父子请求日志可见，子代理请求 `reasoning_effort` 为空、`fast=0`，父代理为 `max` / `fast=1`。根因在 Cursor 客户端：`Task` 工具的 `model` 参数会被解析成裸父模型 id，子代理 run 的 `requested_model` 只带 `modelId`，不带父代理选中的 `context` / `reasoning` / `fast` 参数；桥接 Anthropic 模型的 `anthropic_thinking_effort` 又是 `none`（不补默认思考档位），于是发往上游的 `/v1/messages` 没有 `output_config.effort`，Magpie 请求日志里没有「推理强度」行。
+- **修复方式**：会话注册表按请求 ID 保留解析后的 `ModelSpec` 快照（最近 256 条）；Task 子代理请求（带 `x-parent-request-id` 父请求头）编译时，若自身未携带 reasoning 参数且模型与父相同，则继承父请求的 reasoning effort、fast 与上下文档位。实测把 Task 的 `model` 注入为目录变体字符串反而会被客户端原样发往上游并报 `ERROR_BAD_MODEL_NAME`，因此 `Task.model` 注入保持裸模型 id。
+- **日志**：新增 INFO 日志 `resolved run model`（model_id / effort / fast / context / subagent / inherited）便于核对父子请求。
+- **测试**：新增 `inherit_parent_model`（同模型复制父选择、异模型不继承）、`RequestModels` 快照覆盖与容量淘汰、`prepare_call` 默认/显式 model 注入用例；`cargo test -p cursor-server` 与严格 clippy 全部通过。
+- 版本号升至 0.2.33。
+
 ## 0.2.32 — 2026-12-15
 
 - **修复（控制台排序不生效）**：桥接引擎此前在解析 `connection.json` 时按 `m.id != c.model` 把当前选中模型强制排到目录第 0 位，导致控制台 `modelOrder` 调整的顺序在 Grok Build（Cursor）里总被选中模型抢占第一。现在 `catalogue()` 保留 `effective.json` 的模型顺序（即控制台 `modelOrder`）；选中模型改由 `bridge_default_model_hash` 设置单独记录，`GetDefaultModel` / `GetDefaultModelForCli` 优先返回该模型，哈希缺失或失效时回退第一行，保持新会话默认模型行为不变。

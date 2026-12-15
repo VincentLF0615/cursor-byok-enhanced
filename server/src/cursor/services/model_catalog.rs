@@ -272,6 +272,13 @@ const EFFORTS: [(&str, &str); 5] = [
 ];
 const DEFAULT_CONTEXT: &str = "200k";
 
+fn variant_string(name: &str, context: &str, effort: Option<&str>, fast: bool) -> String {
+    match effort {
+        Some(effort) => format!("{name}[context={context},reasoning={effort},fast={fast}]"),
+        None => format!("{name}[context={context},fast={fast}]"),
+    }
+}
+
 fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> {
     let mut contexts = CONTEXTS
         .into_iter()
@@ -747,12 +754,12 @@ fn model_variant(
         is_default_non_max_config: is_default.then_some(true),
         tooltip_data: Some(tooltip.clone()),
         display_name_outside_picker: Some(display_name),
-        variant_string_representation: Some(match effort {
-            Some((effort, _)) => {
-                format!("{name}[context={context},reasoning={effort},fast={fast}]")
-            }
-            None => format!("{name}[context={context},fast={fast}]"),
-        }),
+        variant_string_representation: Some(variant_string(
+            name,
+            context,
+            effort.map(|(effort, _)| effort),
+            fast,
+        )),
         legacy_slug: Some(format!(
             "{name}-{context}{}{}",
             effort

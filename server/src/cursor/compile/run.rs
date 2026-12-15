@@ -14,8 +14,8 @@ use crate::{
         tools::runtime::{ExecContext, SubagentModel},
     },
     model::{
-        CanonicalMessage, ContentPart, ConversationId, MessageContent, Origin, PreparedRun,
-        PromptSpec, Role, RunAction, RunId, RunKind,
+        CanonicalMessage, ContentPart, ConversationId, MessageContent, ModelLatency, ModelSpec,
+        Origin, PreparedRun, PromptSpec, Role, RunAction, RunId, RunKind,
     },
     store::{BlobId, Store},
     Error, Result,
@@ -55,6 +55,12 @@ pub(crate) struct PrepareDependencies<'a> {
     pub blob_sync: &'a BlobSynchronizer,
     pub context_sync: &'a RequestContextSynchronizer,
     pub local_rules_dir: Option<&'a std::path::Path>,
+    /// Parent Cursor request id from the `x-parent-request-id` header. Task
+    /// subagent runs carry it while their own request omits the parent's
+    /// selected model parameters.
+    pub parent_request_id: Option<&'a str>,
+    /// The model the parent request resolved to, when still known.
+    pub parent_model: Option<&'a ModelSpec>,
 }
 
 pub(crate) async fn prepare(
@@ -69,6 +75,8 @@ pub(crate) async fn prepare(
         blob_sync,
         context_sync,
         local_rules_dir,
+        parent_request_id,
+        parent_model,
     } = dependencies;
     checkpoint
         .import_prefetched(&request.pre_fetched_blobs)
@@ -152,9 +160,23 @@ pub(crate) async fn prepare(
         mode_from_proto(mode_number)?
     };
     let mut model = model::requested_model(request)?;
+    let requested_parameters = model.reasoning.effort.is_some();
     if let Some(configured_model) = store.model(&model.model_id).await? {
         configured_model.configure(&mut model);
     }
+    let inherited = match parent_model {
+        Some(parent) if !requested_parameters => inherit_parent_model(&mut model, parent),
+        _ => false,
+    };
+    tracing::info!(
+        model_id = %model.model_id,
+        effort = model.reasoning.effort.as_deref().unwrap_or(""),
+        fast = model.latency == ModelLatency::Fast,
+        context = model.context_window_tokens.unwrap_or_default(),
+        subagent = parent_request_id.is_some() || request.subagent_type_name.is_some(),
+        inherited,
+        "resolved run model"
+    );
     let dynamic = context::dynamic_mcp(request, &request_context)?;
     let subagent_model_overrides = model::overrides(request)?;
     let subagents_disabled = subagent_model_overrides
@@ -635,5 +657,132 @@ fn exec_context(
             .unwrap_or_default(),
         admin_command_denylist: request_context.admin_command_denylist.clone(),
         mcp_routes: context::meta_mcp_routes(request_context),
+    }
+}
+
+/// Cursor resolves the Task `model` argument to a bare model id before it
+/// starts a subagent, so the subagent request loses the parent's selected
+/// variant parameters (`reasoning` effort, `fast`, `context`). When the
+/// subagent runs the same model and the request did not select its own
+/// parameters, re-attach the parent's selection.
+fn inherit_parent_model(model: &mut ModelSpec, parent: &ModelSpec) -> bool {
+    if model.model_id != parent.model_id {
+        return false;
+    }
+    model.reasoning.effort = parent.reasoning.effort.clone();
+    model.reasoning.enabled |= parent.reasoning.enabled || model.reasoning.effort.is_some();
+    model.latency = parent.latency.clone();
+    model.context_window_tokens = parent.context_window_tokens;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ReasoningSpec, SubagentKind, SubagentModelOverride};
+
+    fn model_spec(
+        model_id: &str,
+        effort: Option<&str>,
+        fast: bool,
+        context: Option<u64>,
+    ) -> ModelSpec {
+        ModelSpec {
+            model_id: model_id.into(),
+            display_name: None,
+            reasoning: ReasoningSpec {
+                enabled: effort.is_some(),
+                effort: effort.map(str::to_owned),
+            },
+            latency: if fast {
+                ModelLatency::Fast
+            } else {
+                ModelLatency::Standard
+            },
+            max_output_tokens: None,
+            context_window_tokens: context,
+            supports_image_generation: false,
+            extra_params: serde_json::json!({}),
+        }
+    }
+
+    fn request() -> pb::AgentRunRequest {
+        pb::AgentRunRequest {
+            conversation_id: Some("conv".into()),
+            ..Default::default()
+        }
+    }
+
+    fn context_for(
+        parent: &ModelSpec,
+        overrides: &[(SubagentKind, SubagentModelOverride)],
+    ) -> ExecContext {
+        exec_context(
+            &request(),
+            &pb::RequestContext::default(),
+            &ConversationId::new("conv"),
+            &parent.model_id,
+            false,
+            overrides,
+        )
+    }
+
+    #[test]
+    fn exec_context_injects_the_parent_model_id() {
+        let parent = model_spec("c4ae851b83ea7bb7", Some("max"), true, Some(1_000_000));
+        let context = context_for(&parent, &[]);
+        assert_eq!(context.default_subagent_model, "c4ae851b83ea7bb7");
+        assert!(context.subagent_model.is_none());
+    }
+
+    #[test]
+    fn exec_context_inherit_override_tracks_the_parent_model() {
+        let parent = model_spec("c4ae851b83ea7bb7", Some("max"), true, Some(1_000_000));
+        let context = context_for(
+            &parent,
+            &[(SubagentKind::GeneralPurpose, SubagentModelOverride::Inherit)],
+        );
+        let Some(SubagentModel::Model(model)) = context.subagent_model else {
+            panic!("inherit override must select a model");
+        };
+        assert_eq!(model, "c4ae851b83ea7bb7");
+    }
+
+    #[test]
+    fn exec_context_explicit_override_uses_its_own_model() {
+        let parent = model_spec("c4ae851b83ea7bb7", Some("max"), true, Some(1_000_000));
+        let explicit = model_spec("another-hash", Some("high"), false, Some(200_000));
+        let context = context_for(
+            &parent,
+            &[(
+                SubagentKind::GeneralPurpose,
+                SubagentModelOverride::Explicit(explicit),
+            )],
+        );
+        let Some(SubagentModel::Model(model)) = context.subagent_model else {
+            panic!("explicit override must select a model");
+        };
+        assert_eq!(model, "another-hash");
+    }
+
+    #[test]
+    fn inherit_parent_model_copies_the_parent_selection() {
+        let parent = model_spec("c4ae851b83ea7bb7", Some("max"), true, Some(1_000_000));
+        let mut child = model_spec("c4ae851b83ea7bb7", None, false, Some(1_000_000));
+        assert!(inherit_parent_model(&mut child, &parent));
+        assert_eq!(child.reasoning.effort.as_deref(), Some("max"));
+        assert!(child.reasoning.enabled);
+        assert_eq!(child.latency, ModelLatency::Fast);
+        assert_eq!(child.context_window_tokens, Some(1_000_000));
+    }
+
+    #[test]
+    fn inherit_parent_model_ignores_another_model() {
+        let parent = model_spec("c4ae851b83ea7bb7", Some("max"), true, Some(1_000_000));
+        let mut child = model_spec("another-hash", None, false, Some(200_000));
+        assert!(!inherit_parent_model(&mut child, &parent));
+        assert_eq!(child.reasoning.effort, None);
+        assert_eq!(child.latency, ModelLatency::Standard);
+        assert_eq!(child.context_window_tokens, Some(200_000));
     }
 }
