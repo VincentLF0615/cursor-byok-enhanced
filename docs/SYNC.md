@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.33`，发布标签 `engine-0.2.33`
+- 当前引擎版本：`0.2.34`，发布标签 `engine-0.2.34`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.33 -m "cursor-byok-enhanced engine 0.2.33"
+git tag -a engine-0.2.34 -m "cursor-byok-enhanced engine 0.2.34"
 git push origin main
-git push origin engine-0.2.33
+git push origin engine-0.2.34
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.33
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.33 --depth 1 \
+git clone --branch engine-0.2.34 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.34` | `0.2.82` | 子代理跨模型继承：Task 子代理按 `subagent_model_overrides` 应用 Sonnet 等子代理模型的 effort/fast/context |
 | `0.2.33` | `0.2.80` | Task 子代理继承父请求的 reasoning effort / fast / context（会话注册表保留请求模型快照，子代理按父请求头补齐） |
 | `0.2.32` | `0.2.79` | 收回「选中模型强制置顶」：目录顺序沿用控制台 `modelOrder`，选中模型改由 `bridge_default_model_hash` 作为显式默认模型（默认查询优先返回，缺失回退第一行） |
 | `0.2.31` | `0.2.77` | 请求协议兼容：HTTP/1.0 轮询 `RunPoll`、HTTP/2 双向流 `AgentService/Run`（含 gzip Connect 帧）、Agent Review bidi/poll、`GetServerConfig` 随协议选择放开 h2、内置 hudsucker 补丁保留上游 HTTP/2 |

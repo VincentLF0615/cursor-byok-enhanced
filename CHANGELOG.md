@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.34 — 2026-12-15
+
+- **修复（子代理指定不同模型时没有推理强度）**：父代理 Opus（1M Max Fast）并把 Explore/Task 子代理模型设为 Sonnet（1M Max Fast）时，子代理请求 `group/sonnet` 的 `reasoning_effort` 为空、`fast=0`，Magpie 日志没有「推理强度」行。0.2.33 的继承只覆盖「子代理与父代理同模型」，跨模型时无参数可继承。
+- **修复方式**：父请求的 `subagent_model_overrides`（Cursor Task Models 设置，例如 `explore → Sonnet × 1M × max × fast`）随请求模型快照一起保留（`RequestModelSnapshot`）；子代理请求编译时，若自身未携带 reasoning 参数，先按子代理模型 id 匹配当前请求 / 父请求的 override 并应用其 effort、fast 与上下文档位（`inherited="subagent_model"` / `"parent_subagent_model"`），无匹配时再回退到同模型父继承（`"parent"`）。
+- **日志**：`resolved run model` 新增 `overrides`（如 `["explore:…[1000000|max|true]"]`），`inherited` 显示继承来源。
+- **真机验证**：父 Opus 1M Max Fast、Explore Subagent Model = Sonnet 1M Max Fast；两个并行子代理请求均为 `group/sonnet`、`reasoning_effort=max`、`fast=1`，Magpie routing 全部 `effort=max`；子代理执行 Shell 输出 `sonnet-a-ok` / `sonnet-b-ok`，完成后父代理汇总成功。
+- **测试**：新增跨模型 override（当前请求/父请求）、override 无 effort 忽略、同模型父继承回退等用例；`cargo test -p cursor-server` 与严格 clippy 全部通过。
+- 版本号升至 0.2.34。
+
 ## 0.2.33 — 2026-12-15
 
 - **修复（Task / Multitask 子代理没有推理强度）**：Real-machine 对比父子请求日志可见，子代理请求 `reasoning_effort` 为空、`fast=0`，父代理为 `max` / `fast=1`。根因在 Cursor 客户端：`Task` 工具的 `model` 参数会被解析成裸父模型 id，子代理 run 的 `requested_model` 只带 `modelId`，不带父代理选中的 `context` / `reasoning` / `fast` 参数；桥接 Anthropic 模型的 `anthropic_thinking_effort` 又是 `none`（不补默认思考档位），于是发往上游的 `/v1/messages` 没有 `output_config.effort`，Magpie 请求日志里没有「推理强度」行。

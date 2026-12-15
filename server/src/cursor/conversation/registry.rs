@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::{
     cursor::{prompting::PromptCompiler, transport::TransportHandle},
-    model::{ConversationId, ModelSpec, RunId},
+    model::{ConversationId, ModelSpec, RunId, SubagentKind, SubagentModelOverride},
     provider::Provider,
     run::{CommandResult, RunHandle},
     search::WebCache,
@@ -45,8 +45,19 @@ pub(crate) struct ConversationDependencies {
 /// inherit their parent's selected model parameters.
 const REQUEST_MODEL_CAPACITY: usize = 256;
 
+/// The resolved model and Task model overrides of one Cursor request. A Task
+/// subagent run references its parent request but resolves its own model to a
+/// bare id, so this snapshot restores the selected reasoning effort, fast flag
+/// and context window (from the override that matches the subagent's model, or
+/// from the parent when the models are the same).
+#[derive(Clone)]
+pub(crate) struct RequestModelSnapshot {
+    pub model: ModelSpec,
+    pub subagent_overrides: Vec<(SubagentKind, SubagentModelOverride)>,
+}
+
 struct RequestModels {
-    models: HashMap<String, ModelSpec>,
+    models: HashMap<String, RequestModelSnapshot>,
     order: VecDeque<String>,
 }
 
@@ -58,11 +69,11 @@ impl RequestModels {
         }
     }
 
-    fn remember(&mut self, request_id: &str, model: ModelSpec) {
+    fn remember(&mut self, request_id: &str, snapshot: RequestModelSnapshot) {
         if !self.models.contains_key(request_id) {
             self.order.push_back(request_id.to_owned());
         }
-        self.models.insert(request_id.to_owned(), model);
+        self.models.insert(request_id.to_owned(), snapshot);
         while self.models.len() > REQUEST_MODEL_CAPACITY {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -198,15 +209,22 @@ impl ConversationRegistry {
     /// Keeps the model a Cursor request resolved to so its Task subagent runs
     /// (which reference this request as their parent) can inherit the
     /// selected reasoning effort, fast flag and context window.
-    pub(crate) async fn remember_request_model(&self, request_id: &str, model: ModelSpec) {
+    pub(crate) async fn remember_request_model(
+        &self,
+        request_id: &str,
+        snapshot: RequestModelSnapshot,
+    ) {
         self.inner
             .request_models
             .lock()
             .await
-            .remember(request_id, model);
+            .remember(request_id, snapshot);
     }
 
-    pub(crate) async fn request_model(&self, request_id: &str) -> Option<ModelSpec> {
+    pub(crate) async fn request_model_snapshot(
+        &self,
+        request_id: &str,
+    ) -> Option<RequestModelSnapshot> {
         self.inner
             .request_models
             .lock()
@@ -390,37 +408,40 @@ mod tests {
     use super::*;
     use crate::model::ReasoningSpec;
 
-    fn model(effort: &str) -> ModelSpec {
+    fn snapshot(effort: &str) -> RequestModelSnapshot {
         let mut spec = ModelSpec::new("model-id");
         spec.reasoning = ReasoningSpec {
             enabled: true,
             effort: Some(effort.into()),
         };
-        spec
+        RequestModelSnapshot {
+            model: spec,
+            subagent_overrides: Vec::new(),
+        }
     }
 
     #[test]
     fn request_models_keep_the_latest_snapshots() {
         let mut models = RequestModels::new();
-        models.remember("parent", model("max"));
+        models.remember("parent", snapshot("max"));
         assert_eq!(
             models
                 .models
                 .get("parent")
-                .and_then(|model| model.reasoning.effort.as_deref()),
+                .and_then(|model| model.model.reasoning.effort.as_deref()),
             Some("max")
         );
-        models.remember("parent", model("high"));
+        models.remember("parent", snapshot("high"));
         assert_eq!(models.models.len(), 1);
         assert_eq!(
             models
                 .models
                 .get("parent")
-                .and_then(|model| model.reasoning.effort.as_deref()),
+                .and_then(|model| model.model.reasoning.effort.as_deref()),
             Some("high")
         );
         for index in 0..REQUEST_MODEL_CAPACITY {
-            models.remember(&format!("req-{index}"), model("max"));
+            models.remember(&format!("req-{index}"), snapshot("max"));
         }
         assert_eq!(models.models.len(), REQUEST_MODEL_CAPACITY);
         assert!(!models.models.contains_key("parent"));

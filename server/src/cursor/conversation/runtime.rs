@@ -23,7 +23,8 @@ use crate::{
 
 use super::{
     CompiledMessages, ConversationDependencies, ConversationOutput, ConversationOutputDependencies,
-    ConversationRegistry, MessageDelivery, RunFinish, TransportCommand, TransportFinish,
+    ConversationRegistry, MessageDelivery, RequestModelSnapshot, RunFinish, TransportCommand,
+    TransportFinish,
 };
 
 pub struct ConversationRuntime;
@@ -838,8 +839,8 @@ fn spawn_run_request(
         // parameters. Look up the parent's model so the compiler can inherit
         // the reasoning effort, fast flag and context window.
         let parent_request_id = handle.parent().map(|parent| parent.request_id.clone());
-        let parent_model = match parent_request_id.as_deref() {
-            Some(request_id) => registry.request_model(request_id).await,
+        let parent_snapshot = match parent_request_id.as_deref() {
+            Some(request_id) => registry.request_model_snapshot(request_id).await,
             None => None,
         };
         let prepared = tokio::select! {
@@ -856,7 +857,10 @@ fn spawn_run_request(
                     context_sync: &context_sync,
                     local_rules_dir: dependencies.local_rules_dir.as_deref(),
                     parent_request_id: parent_request_id.as_deref(),
-                    parent_model: parent_model.as_ref(),
+                    parent_model: parent_snapshot.as_ref().map(|snapshot| &snapshot.model),
+                    parent_overrides: parent_snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.subagent_overrides.as_slice()),
                 },
             ) => prepared,
         };
@@ -881,7 +885,13 @@ fn spawn_run_request(
             }
         };
         registry
-            .remember_request_model(handle.request_id(), prepared.model.clone())
+            .remember_request_model(
+                handle.request_id(),
+                RequestModelSnapshot {
+                    model: prepared.model.clone(),
+                    subagent_overrides: context.subagent_overrides.clone(),
+                },
+            )
             .await;
         checkpoint.configure(
             prepared.model.model_id.clone(),
