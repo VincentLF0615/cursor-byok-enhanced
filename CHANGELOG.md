@@ -7,6 +7,13 @@
 - **测试**：新增强调顺序保留 + 默认模型哈希，以及默认模型查询优先选中模型、未知哈希回退第一行的用例；`cargo test -p cursor-server` 210 项及集成测试全部通过，严格 clippy 无警告。
 - 版本号升至 0.2.32。
 
+## 1.0.4 — 2026-12-15
+
+- **随包引擎升级至 0.2.32**：包含 0.2.25–0.2.32 的全部引擎增强与修复（HTTP/1.0 轮询、HTTP/2 双向流与 Agent Review 三协议入口、Agent Review 上下文预算与自定义提示词、Read 图片 Blob 同步修复等）。
+- **模型目录顺序**：桥接 `catalogue()` 不再把当前连接选中的模型强制排到目录第 0 位，模型目录顺序保留 `effective.json`（控制台 `modelOrder`）的设置；选中模型改由 `bridge_default_model_hash` 作为显式默认模型，`GetDefaultModel` / `GetDefaultModelForCli` 仍优先返回该模型。桌面端未设置该字段时继续回退目录第一行，行为不变。
+- **桌面端行为不变**：桌面应用内配置的模型列表与默认模型逻辑保持原样；本次改动只影响下游插件使用的无头桥接目录排序。
+- 版本号为 `1.0.4`。
+
 本仓库从引擎 `0.2.23` 开始记录。更早的逐版本变化（插件 0.2.2 → 0.2.64 期间）见
 [插件仓库 CHANGELOG](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)。
 
