@@ -1,0 +1,134 @@
+name: Engine assets
+
+on:
+  push:
+    tags:
+      - "engine-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Engine tag to build (for example engine-0.2.37)"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  ENGINE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  linux:
+    name: Linux x64 + arm64
+    runs-on: ubuntu-22.04
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake perl pkg-config python3 \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            libc6-dev-arm64-cross binutils-aarch64-linux-gnu
+
+      - name: Build Linux x64
+        run: cargo build --locked --release -p cursor-server --bin cursor-magpie-bridge
+
+      - name: Build Linux arm64
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          rustup target add aarch64-unknown-linux-gnu
+          cargo build --locked --release --target aarch64-unknown-linux-gnu -p cursor-server --bin cursor-magpie-bridge
+
+      - name: Package
+        run: |
+          version="${ENGINE_TAG#engine-}"
+          mkdir -p dist
+          cp target/release/cursor-magpie-bridge "dist/cursor-magpie-bridge-${version}-linux-x64"
+          strip "dist/cursor-magpie-bridge-${version}-linux-x64"
+          cp target/aarch64-unknown-linux-gnu/release/cursor-magpie-bridge \
+            "dist/cursor-magpie-bridge-${version}-linux-arm64"
+          aarch64-linux-gnu-strip "dist/cursor-magpie-bridge-${version}-linux-arm64"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-linux
+          path: dist/*
+
+  macos:
+    name: macOS arm64 + x64
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Ensure cmake
+        run: command -v cmake >/dev/null || brew install cmake
+
+      - name: Build macOS arm64
+        run: cargo build --locked --release -p cursor-server --bin cursor-magpie-bridge
+
+      - name: Build macOS x64
+        env:
+          CMAKE_OSX_ARCHITECTURES: x86_64
+        run: cargo build --locked --release --target x86_64-apple-darwin -p cursor-server --bin cursor-magpie-bridge
+
+      - name: Package
+        run: |
+          version="${ENGINE_TAG#engine-}"
+          mkdir -p dist
+          cp target/release/cursor-magpie-bridge "dist/cursor-magpie-bridge-${version}-darwin-arm64"
+          cp target/x86_64-apple-darwin/release/cursor-magpie-bridge \
+            "dist/cursor-magpie-bridge-${version}-darwin-x64"
+          codesign --force --sign - --timestamp=none "dist/cursor-magpie-bridge-${version}-darwin-arm64"
+          codesign --force --sign - --timestamp=none "dist/cursor-magpie-bridge-${version}-darwin-x64"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-macos
+          path: dist/*
+
+  windows:
+    name: Windows x64 (mingw cross-build)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install mingw-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+
+      - name: Build Windows x64
+        env:
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu -p cursor-server --bin cursor-magpie-bridge
+
+      - name: Package
+        run: |
+          version="${ENGINE_TAG#engine-}"
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/cursor-magpie-bridge.exe \
+            "dist/cursor-magpie-bridge-${version}-win32-x64.exe"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-windows
+          path: dist/*

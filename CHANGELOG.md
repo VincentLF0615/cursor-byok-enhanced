@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.37 — 2026-12-16
+
+- **修复（Grok Build 3.34.23 / 3.35.4 在 HTTP/1.1 下一直「正在重新连接…」，issue #32 / #33）**：新客户端在 HTTP/2 被禁用时会为 `AgentService/Run` 启用 `wss://api2.cursor.sh/agent/v1/run`（`agent.v1.AgentWebSocketProtocol`）传输。桥接只实现 HTTP 传输，hudsucker 会先用 101 接受升级再把 WebSocket 原样转发到 Cursor 官方，客户端因拿不到本地模型响应而不断重试，界面停在「正在重新连接…」。
+- **Statsig**：`cursor/services/analytics.rs` 在本地与上游 `BootstrapStatsig` 中同时关闭 `nal_websocket_client`（原名与 djb2 哈希键），让客户端回到 `BidiAppend/RunSSE` 或 HTTP/2 `AgentService/Run`。
+- **代理兜底**：`local_app/proxy.rs` 对 cursor 主机的 `/agent/v1/run` WebSocket 升级直接返回 `426 Upgrade Required`；客户端把 426 视为 `upgrade-refused` 并记住改走 HTTP，覆盖客户端仍缓存旧 gate 的情况。
+- **测试**：新增 `nal_websocket_client` 哈希键与关闭结果单测、代理拒绝 `/agent/v1/run` 升级返回 426 的单测；`cargo test -p cursor-server` 与严格 clippy 通过。
+- 版本号升至 0.2.37。
+
 ## 0.2.36 — 2026-12-16
 
 - **构建（发布体积优化）**：根 `Cargo.toml` 新增 `[profile.release]`：`strip = "symbols"`、`lto = "thin"`、`codegen-units = 1`，发布二进制去掉符号表并跨 crate 内联去死代码；`panic = "unwind"` 与全部 8 种 tree-sitter 语法保持不变。

@@ -1,9 +1,10 @@
 //! Configures the local application proxy.
 use std::{net::SocketAddr, sync::Arc};
 
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use hudsucker::{
     certificate_authority::RcgenAuthority,
-    hyper::{Request, Uri},
+    hyper::{Request, Response, Uri},
     rustls::crypto::ring,
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse,
 };
@@ -130,6 +131,20 @@ impl HttpHandler for CursorRelay {
         mut request: Request<Body>,
     ) -> RequestOrResponse {
         let original = request.uri().clone();
+        // Grok Build 3.34.23+/3.35.4 routes AgentService/Run over a WebSocket
+        // when HTTP/2 is disabled. The bridge only implements the HTTP
+        // transports, and hudsucker would otherwise accept the upgrade with
+        // 101 and forward the session untouched to the Cursor upstream. A 426
+        // makes the client remember `upgrade-refused` and fall back to HTTP.
+        if is_cursor_host(original.host().unwrap_or_default())
+            && is_agent_websocket_upgrade(&original, request.headers())
+        {
+            tracing::info!(
+                path = AGENT_RUN_WEBSOCKET_PATH,
+                "refusing Agent WebSocket upgrade; client falls back to HTTP"
+            );
+            return RequestOrResponse::Response(upgrade_required_response());
+        }
         // HTTP/2 collapses a run into one bidirectional `AgentService/Run`
         // stream. Answering it directly here keeps the request and response
         // bodies streaming end to end; rebuilding it as an HTTP/1 backend call
@@ -188,6 +203,40 @@ impl HttpHandler for CursorRelay {
 pub fn is_cursor_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     matches!(host.as_str(), "api2.cursor.sh" | "api3.cursor.sh") || host.ends_with(".cursor.sh")
+}
+
+const AGENT_RUN_WEBSOCKET_PATH: &str = "/agent/v1/run";
+
+fn is_agent_websocket_upgrade(uri: &Uri, headers: &HeaderMap) -> bool {
+    uri.path() == AGENT_RUN_WEBSOCKET_PATH && is_websocket_upgrade(headers)
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let upgrade = headers
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let connection = headers
+        .get(header::CONNECTION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    upgrade && connection
+}
+
+fn upgrade_required_response() -> Response<Body> {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::UPGRADE_REQUIRED;
+    response
+        .headers_mut()
+        .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    response
+        .headers_mut()
+        .insert("sec-websocket-version", HeaderValue::from_static("13"));
+    response
 }
 
 fn is_local_path(path: &str) -> bool {
@@ -257,5 +306,57 @@ mod tests {
         ] {
             assert!(is_local_path(path), "{path} must not reach Cursor upstream");
         }
+    }
+
+    #[tokio::test]
+    async fn agent_run_websocket_upgrade_is_refused_with_426() {
+        let mut relay = CursorRelay {
+            backend: "127.0.0.1:1".parse().unwrap(),
+            tab_mode: Arc::new(RwLock::new(TabMode::default())),
+            agent_review: Arc::new(RwLock::new(AgentReviewConfig::default())),
+            registry: None,
+        };
+        let request = Request::builder()
+            .method("GET")
+            .uri("https://api2.cursor.sh/agent/v1/run")
+            .header("upgrade", "websocket")
+            .header("connection", "keep-alive, Upgrade")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Body::empty())
+            .unwrap();
+        let context = HttpContext {
+            client_addr: "127.0.0.1:1234".parse().unwrap(),
+        };
+        match relay.handle_request(&context, request).await {
+            RequestOrResponse::Response(response) => {
+                assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::UPGRADE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("websocket")
+                );
+            }
+            RequestOrResponse::Request(_) => {
+                panic!("Agent WebSocket upgrade must be refused, not forwarded")
+            }
+        }
+
+        let uri: Uri = "https://api2.cursor.sh/agent/v1/run".parse().unwrap();
+        let mut ordinary = HeaderMap::new();
+        ordinary.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/proto"),
+        );
+        assert!(!is_agent_websocket_upgrade(&uri, &ordinary));
+        let other: Uri = "https://api2.cursor.sh/aiserver.v1.BidiService/BidiAppend"
+            .parse()
+            .unwrap();
+        let mut upgrade = HeaderMap::new();
+        upgrade.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        upgrade.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        assert!(!is_agent_websocket_upgrade(&other, &upgrade));
     }
 }

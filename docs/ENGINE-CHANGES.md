@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.36**，对应插件 `0.2.85`。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.37**，对应插件 `0.2.86`。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -78,6 +78,15 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `cursor/services/server_config.rs`：读取 `CURSOR_BRIDGE_HTTP_PROTOCOL`；`auto` 与显式 `http2` 时省略 `http2_config=FORCE_ALL_DISABLED`（跟随 Grok Build 默认），`http1.1`/`http1.0` 与未设置时保持强制 HTTP/1.1 兜底（新旧客户端都读同一对 `disableHttp2`/`disableHttp1SSE` 设置）。
 - `vendor/hudsucker`：内置补丁保留转发请求的 HTTP/2 版本（原版 `normalize_request` 无条件降为 HTTP/1.1），使官方模型的 h2 双向流可端到端透传；改写为本地后端的请求在处理器中显式设为 HTTP/1.1。
 - `protocol/connect.rs` 与 `protocol/proto.rs`：补充零拷贝拆帧、gzip 解包与 `BidiPollRequest/Response` 类型。
+
+### 1.7 新版 Agent WebSocket 传输兼容（Grok Build 3.34.23+ / 3.35.4，issue #32 / #33）
+
+**现象**：Grok Build 3.34.23 / 3.35.4 在 HTTP/2 被禁用（客户端兼容模式 HTTP/1.1）时，会为 `AgentService/Run` 启用 `wss://api2.cursor.sh/agent/v1/run`（`agent.v1.AgentWebSocketProtocol`，hello / runAccepted 帧）。桥接只实现 HTTP 传输，代理把升级请求放行后 hudsucker 先回 101 再原样转发到 Cursor 官方；客户端拿不到本地模型响应，且默认 `fallbackAfterSocketFailures=false`，于是一直停在「正在重新连接…」。本机 HTTP/2 模式不启用该路径，因此未复现。
+
+**机制**：
+
+- `cursor/services/analytics.rs`：在 `patch_upstream` 与 `local_response` 中都调用 `disable_agent_websocket`，把 `nal_websocket_client`（原名与 djb2 哈希键 `579159465`）置为 `false`，客户端回到 `BidiAppend`/`RunSSE` 或 HTTP/2 `AgentService/Run`；
+- `local_app/proxy.rs`：`handle_request` 对 cursor 主机 `/agent/v1/run` 的 WebSocket 升级返回 `426 Upgrade Required`。客户端把 426 识别为 `upgrade-refused` 并记住改走 HTTP，覆盖客户端仍缓存旧 gate 值的情况；普通 POST 与 HTTP/2 Run 路径不受影响。
 
 **测试**：`connect` 拆帧/解压单测、`local_app::agent_stream` 本地 h2 流与官方透传单测、`bugbot` 轮询包装单测、`server_config` 协议档位单测，以及 `server/tests/protocol_modes.rs` 的 RunPoll 本地/上游端到端用例。
 
@@ -353,7 +362,7 @@ is_background =
 |---|---|
 | `api/cursor` | 后台完成结构与 header 兼容路径（由 integration tests 覆盖） |
 | `bin/cursor-magpie-bridge` | 目录校验、顺序保留与选中模型默认哈希、重复/远程拒绝、原子替换保留旧目录、内存库 schema |
-| `services/analytics` | djb2 与 5 个 gate 的哈希值 |
+| `services/analytics` | djb2 与 6 个 gate 的哈希值、`nal_websocket_client` 双键关闭 |
 | `services/model_catalog` | `LocalCatalogOnly` 不轮询上游、显示配置 wire 字段、合并降级 |
 | `compile/context` | 紧凑渲染省略 schema、阈值边界、367 工具场景 |
 | `compile/insert_messages` | 子代理 id 恢复、缺失拒绝、只有 TaskFinished 占用去重 |
@@ -366,7 +375,7 @@ is_background =
 
 ---
 
-## 9. 改动边界
+## 10. 改动边界
 
 - 不修改 Cursor/Grok Build 安装包、登录与账号体系；
 - 不接管 Tab 补全；

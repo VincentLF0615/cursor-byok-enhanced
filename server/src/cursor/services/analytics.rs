@@ -35,6 +35,11 @@ const AGENT_HOST_GATE: &str = "cursor_agent_host";
 /// Cursor 3.27 的 `agent_host_local_loop` 会切换到全新的本地循环协议
 /// (RunInferenceRunRequest),桥接尚未实现,所以显式关闭,继续走经典 agent 循环。
 const LOCAL_LOOP_GATE: &str = "agent_host_local_loop";
+/// Grok Build 3.34.23 / 3.35.4 在 HTTP/2 被禁用时会把 `AgentService/Run`
+/// 改走 `wss://api2.cursor.sh/agent/v1/run`（`agent.v1.AgentWebSocketProtocol`），
+/// 桥接只实现 HTTP 传输，WS 升级会被 hudsucker 原样转发到 Cursor 官方并在
+/// 客户端形成重连循环。关闭此 gate 让客户端继续使用 HTTP/1.1 SSE 或 HTTP/2。
+const AGENT_WEBSOCKET_GATE: &str = "nal_websocket_client";
 const LOCAL_RULE: &str = "local_enabled";
 
 #[derive(Clone, PartialEq, Message)]
@@ -77,6 +82,7 @@ fn patch_upstream(response: proxy::BufferedResponse) -> Result<Response<Body>> {
     enable_long_running_jobs(&mut config)?;
     enable_agent_store_sync(&mut config)?;
     enable_agent_host(&mut config)?;
+    disable_agent_websocket(&mut config)?;
     log_gates("upstream", &config);
     message.config = serde_json::to_string(&config)?;
     Ok(response.with_body(encode_unary(&message, framed)))
@@ -109,6 +115,7 @@ fn local_response() -> Result<Response<Body>> {
     enable_long_running_jobs(&mut config)?;
     enable_agent_store_sync(&mut config)?;
     enable_agent_host(&mut config)?;
+    disable_agent_websocket(&mut config)?;
     log_gates("local", &config);
     let message = BootstrapStatsigResponse {
         config: serde_json::to_string(&config)?,
@@ -149,6 +156,10 @@ fn enable_agent_host(config: &mut Value) -> Result<()> {
 
 fn enable_agent_store_sync(config: &mut Value) -> Result<()> {
     set_gate(config, AGENT_STORE_SYNC_GATE, true)
+}
+
+fn disable_agent_websocket(config: &mut Value) -> Result<()> {
+    set_gate(config, AGENT_WEBSOCKET_GATE, false)
 }
 
 /// Applies a gate under both its canonical name and its Statsig lookup key.
@@ -292,5 +303,15 @@ mod tests {
         assert_eq!(djb2("long_running_jobs"), "119294905");
         assert_eq!(djb2("nal_agent_retries"), "101914982");
         assert_eq!(djb2("agent_host_local_loop"), "1967931573");
+        assert_eq!(djb2("nal_websocket_client"), "579159465");
+    }
+
+    #[test]
+    fn disables_agent_websocket_gate_under_both_keys() {
+        let mut config = json!({"feature_gates": {}, "hash_used": "djb2"});
+        disable_agent_websocket(&mut config).unwrap();
+        for key in [AGENT_WEBSOCKET_GATE, "579159465"] {
+            assert_eq!(config["feature_gates"][key]["value"], Value::Bool(false));
+        }
     }
 }
