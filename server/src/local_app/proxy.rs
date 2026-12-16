@@ -131,19 +131,8 @@ impl HttpHandler for CursorRelay {
         mut request: Request<Body>,
     ) -> RequestOrResponse {
         let original = request.uri().clone();
-        // Grok Build 3.34.23+/3.35.4 routes AgentService/Run over a WebSocket
-        // when HTTP/2 is disabled. The bridge only implements the HTTP
-        // transports, and hudsucker would otherwise accept the upgrade with
-        // 101 and forward the session untouched to the Cursor upstream. A 426
-        // makes the client remember `upgrade-refused` and fall back to HTTP.
-        if is_cursor_host(original.host().unwrap_or_default())
-            && is_agent_websocket_upgrade(&original, request.headers())
-        {
-            tracing::info!(
-                path = AGENT_RUN_WEBSOCKET_PATH,
-                "refusing Agent WebSocket upgrade; client falls back to HTTP"
-            );
-            return RequestOrResponse::Response(upgrade_required_response());
+        if let Some(response) = refuse_agent_websocket(&request) {
+            return RequestOrResponse::Response(response);
         }
         // HTTP/2 collapses a run into one bidirectional `AgentService/Run`
         // stream. Answering it directly here keeps the request and response
@@ -206,6 +195,25 @@ pub fn is_cursor_host(host: &str) -> bool {
 }
 
 const AGENT_RUN_WEBSOCKET_PATH: &str = "/agent/v1/run";
+
+// Grok Build 3.34.23+/3.35.4 routes AgentService/Run over a WebSocket when
+// HTTP/2 is disabled. The bridge only implements the HTTP transports, and
+// hudsucker would otherwise accept the upgrade with 101 and forward the
+// session untouched to the Cursor upstream. A 426 makes the client remember
+// `upgrade-refused` and fall back to HTTP.
+fn refuse_agent_websocket(request: &Request<Body>) -> Option<Response<Body>> {
+    let uri = request.uri();
+    if !is_cursor_host(uri.host().unwrap_or_default())
+        || !is_agent_websocket_upgrade(uri, request.headers())
+    {
+        return None;
+    }
+    tracing::info!(
+        path = AGENT_RUN_WEBSOCKET_PATH,
+        "refusing Agent WebSocket upgrade; client falls back to HTTP"
+    );
+    Some(upgrade_required_response())
+}
 
 fn is_agent_websocket_upgrade(uri: &Uri, headers: &HeaderMap) -> bool {
     uri.path() == AGENT_RUN_WEBSOCKET_PATH && is_websocket_upgrade(headers)
@@ -308,14 +316,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn agent_run_websocket_upgrade_is_refused_with_426() {
-        let mut relay = CursorRelay {
-            backend: "127.0.0.1:1".parse().unwrap(),
-            tab_mode: Arc::new(RwLock::new(TabMode::default())),
-            agent_review: Arc::new(RwLock::new(AgentReviewConfig::default())),
-            registry: None,
-        };
+    #[test]
+    fn agent_run_websocket_upgrade_is_refused_with_426() {
         let request = Request::builder()
             .method("GET")
             .uri("https://api2.cursor.sh/agent/v1/run")
@@ -325,24 +327,16 @@ mod tests {
             .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
             .body(Body::empty())
             .unwrap();
-        let context = HttpContext {
-            client_addr: "127.0.0.1:1234".parse().unwrap(),
-        };
-        match relay.handle_request(&context, request).await {
-            RequestOrResponse::Response(response) => {
-                assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
-                assert_eq!(
-                    response
-                        .headers()
-                        .get(header::UPGRADE)
-                        .and_then(|value| value.to_str().ok()),
-                    Some("websocket")
-                );
-            }
-            RequestOrResponse::Request(_) => {
-                panic!("Agent WebSocket upgrade must be refused, not forwarded")
-            }
-        }
+        let response =
+            refuse_agent_websocket(&request).expect("Agent WebSocket upgrade must be refused");
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::UPGRADE)
+                .and_then(|value| value.to_str().ok()),
+            Some("websocket")
+        );
 
         let uri: Uri = "https://api2.cursor.sh/agent/v1/run".parse().unwrap();
         let mut ordinary = HeaderMap::new();
