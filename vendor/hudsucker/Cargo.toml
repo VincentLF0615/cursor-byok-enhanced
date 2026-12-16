@@ -258,9 +258,11 @@ optional = true
 
 [dependencies.tokio-rustls]
 version = "0.26.3"
+default-features = false
 features = [
     "logging",
     "tls12",
+    "ring",
 ]
 
 [dependencies.tokio-tungstenite]

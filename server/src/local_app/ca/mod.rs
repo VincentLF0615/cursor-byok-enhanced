@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, RsaKeySize, PKCS_RSA_SHA256,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
 };
 #[cfg(target_os = "macos")]
 use sha1::{Digest, Sha1};
@@ -121,7 +121,10 @@ impl CaManager {
         #[cfg(unix)]
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
 
-        let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_3072)
+        // rcgen's ring backend (the shipped crypto stack) cannot generate RSA
+        // keys, so new CAs use ECDSA P-256. Existing RSA CA PEM files still
+        // load through KeyPair::from_pem and keep signing leaf certificates.
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|error| Error::Config(format!("generate CA key: {error}")))?;
         let mut params = CertificateParams::new(Vec::<String>::new())
             .map_err(|error| Error::Config(format!("create CA parameters: {error}")))?;

@@ -4,7 +4,7 @@ use std::{net::SocketAddr, sync::Arc};
 use hudsucker::{
     certificate_authority::RcgenAuthority,
     hyper::{Request, Uri},
-    rustls::crypto::aws_lc_rs,
+    rustls::crypto::ring,
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse,
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -64,11 +64,11 @@ impl ProxyRuntime {
         let listener = bind_proxy_listener(requested_port).await?;
         let address = listener.local_addr()?;
         let (stop, done) = oneshot::channel();
-        let authority = RcgenAuthority::new(ca.issuer, 1_000, aws_lc_rs::default_provider());
+        let authority = RcgenAuthority::new(ca.issuer, 1_000, ring::default_provider());
         let proxy = Proxy::builder()
             .with_listener(listener)
             .with_ca(authority)
-            .with_rustls_connector(aws_lc_rs::default_provider())
+            .with_rustls_connector(ring::default_provider())
             .with_http_handler(CursorRelay {
                 backend,
                 tab_mode,

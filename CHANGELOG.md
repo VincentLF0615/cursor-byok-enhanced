@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.36 — 2026-12-16
+
+- **构建（发布体积优化）**：根 `Cargo.toml` 新增 `[profile.release]`：`strip = "symbols"`、`lto = "thin"`、`codegen-units = 1`，发布二进制去掉符号表并跨 crate 内联去死代码；`panic = "unwind"` 与全部 8 种 tree-sitter 语法保持不变。
+- **依赖（统一加密后端为 ring）**：`rcgen` 去掉 `aws_lc_rs` feature（使用默认 `ring`），`local_app/proxy.rs` 的 `RcgenAuthority` 与 rustls connector 改用 `rustls::crypto::ring::default_provider()`；vendored `hudsucker` 的 `tokio-rustls` 关闭默认 feature 并显式启用 `ring`，不再经 `tokio-rustls` 默认值引入 `aws-lc-rs`。`aws-lc-rs` / `aws-lc-sys`（CMake 构建的 4.3MB 静态库）从依赖树移除。
+- **本地 CA（适配 ring 后端）**：ring 不提供 RSA 密钥生成，新建 CA 改用 ECDSA P-256（`PKCS_ECDSA_P256_SHA256`）；既有 RSA CA 私钥仍由 `KeyPair::from_pem` 正常加载并继续签发叶子证书，已信任 CA 的用户无需更换证书。
+- **测试**：`cargo test -p cursor-server`（NO_PROXY 本地回环）与严格 clippy 通过；本机实测本地代理、HTTPS 转发与证书签发正常。
+- 版本号升至 0.2.36。
+
 ## 0.2.35 — 2026-12-16
 
 - **新增（无模型待机启动）**：桥接引擎允许空的模型目录与空的选中模型。此前 `catalogue()` 要求 `model` 必须存在于非空 `models` 中，`replace_bridge_models` 也拒绝空目录，用户首次安装尚未在 Magpie 配置供应商模型时引擎无法启动。现在空目录是合法待机状态（`default_model_hash` 为空、模型表清空），代理仍正常就绪；Magpie 后续写入模型目录后引擎按既有 2 秒热更新自动加载，无需重启。

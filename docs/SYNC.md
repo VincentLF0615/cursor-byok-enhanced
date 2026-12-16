@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.35`，发布标签 `engine-0.2.35`
+- 当前引擎版本：`0.2.36`，发布标签 `engine-0.2.36`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.35 -m "cursor-byok-enhanced engine 0.2.35"
+git tag -a engine-0.2.36 -m "cursor-byok-enhanced engine 0.2.36"
 git push origin main
-git push origin engine-0.2.35
+git push origin engine-0.2.36
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.35
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.35 --depth 1 \
+git clone --branch engine-0.2.36 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.36` | `0.2.85` | 发布体积优化：release 配置 `strip = "symbols"` + `lto = "thin"` + `codegen-units = 1`；统一加密后端为 ring（移除 `aws-lc-rs`/`aws-lc-sys`）；插件发布资产改为 gzip 压缩分发 |
 | `0.2.35` | `0.2.84` | 无模型待机启动：引擎允许空模型目录与空选中模型，首次安装未配置供应商模型时也可启动并挂代理，模型出现后热更新 |
 | `0.2.34` | `0.2.82` | 子代理跨模型继承：Task 子代理按 `subagent_model_overrides` 应用 Sonnet 等子代理模型的 effort/fast/context |
 | `0.2.33` | `0.2.80` | Task 子代理继承父请求的 reasoning effort / fast / context（会话注册表保留请求模型快照，子代理按父请求头补齐） |
