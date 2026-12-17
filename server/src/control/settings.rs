@@ -161,6 +161,57 @@ pub async fn update_pricing_settings(
     Ok(Json(service.set_pricing_settings(settings).await?))
 }
 
+/// Agent Review settings plus the engine's built-in prompt so the UI can show
+/// the default and offer a reset without duplicating the prompt text.
+#[derive(Serialize)]
+pub struct AgentReviewSettingsView {
+    pub mode: crate::cursor::services::bugbot::AgentReviewMode,
+    pub model: String,
+    pub budget: crate::cursor::services::bugbot::AgentReviewBudget,
+    pub instructions: String,
+    pub default_instructions: &'static str,
+}
+
+impl AgentReviewSettingsView {
+    fn new(settings: crate::cursor::services::bugbot::AgentReviewConfig) -> Self {
+        Self {
+            mode: settings.mode,
+            model: settings.model,
+            budget: settings.budget,
+            instructions: settings.instructions,
+            default_instructions: crate::api::cursor::bugbot::DEFAULT_REVIEW_INSTRUCTIONS,
+        }
+    }
+}
+
+pub async fn get_agent_review(
+    State(service): State<ControlService>,
+) -> Result<Json<AgentReviewSettingsView>> {
+    let settings = service.agent_review_settings().await?;
+    Ok(Json(AgentReviewSettingsView::new(settings)))
+}
+
+pub async fn update_agent_review(
+    State(service): State<ControlService>,
+    Json(settings): Json<crate::cursor::services::bugbot::AgentReviewConfig>,
+) -> Result<Json<AgentReviewSettingsView>> {
+    let saved = service.set_agent_review_settings(settings).await?;
+    Ok(Json(AgentReviewSettingsView::new(saved)))
+}
+
+pub async fn get_auto_review(
+    State(service): State<ControlService>,
+) -> Result<Json<crate::cursor::services::auto_review::AutoReviewConfig>> {
+    Ok(Json(service.auto_review_settings().await?))
+}
+
+pub async fn update_auto_review(
+    State(service): State<ControlService>,
+    Json(settings): Json<crate::cursor::services::auto_review::AutoReviewConfig>,
+) -> Result<Json<crate::cursor::services::auto_review::AutoReviewConfig>> {
+    Ok(Json(service.set_auto_review_settings(settings).await?))
+}
+
 fn requested_commit_locale(headers: &HeaderMap) -> CommitPromptLocale {
     headers
         .get(header::ACCEPT_LANGUAGE)

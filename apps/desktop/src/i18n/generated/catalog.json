@@ -131,7 +131,7 @@
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 183,
+          "line": 184,
           "column": 82
         },
         {
@@ -372,7 +372,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 100,
+          "line": 101,
           "column": 38
         }
       ]
@@ -401,7 +401,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 279,
+          "line": 282,
           "column": 26
         }
       ]
@@ -648,6 +648,18 @@
         }
       ]
     },
+    "179b0e7f48d7dba5": {
+      "source": "恢复默认提示词",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 177,
+          "column": 14
+        }
+      ]
+    },
     "1813d362a82fd437": {
       "source": "最大化窗口",
       "kind": "text",
@@ -669,6 +681,18 @@
           "file": "features/plugins/PluginManagementPage.tsx",
           "line": 123,
           "column": 16
+        }
+      ]
+    },
+    "195298428ccc7c37": {
+      "source": "上下文预算",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 149,
+          "column": 20
         }
       ]
     },
@@ -781,7 +805,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 283,
+          "line": 286,
           "column": 131
         }
       ]
@@ -807,17 +831,17 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 70,
+          "line": 71,
           "column": 42
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 188,
+          "line": 189,
           "column": 22
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 215,
+          "line": 216,
           "column": 58
         }
       ]
@@ -855,6 +879,18 @@
           "file": "features/models/LegacyModelImport.tsx",
           "line": 65,
           "column": 20
+        }
+      ]
+    },
+    "1d54c6c2d1076701": {
+      "source": "省（约 50K token）",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 158,
+          "column": 42
         }
       ]
     },
@@ -916,7 +952,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 256,
+          "line": 259,
           "column": 43
         }
       ]
@@ -940,7 +976,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 125,
+          "line": 126,
           "column": 15
         }
       ]
@@ -957,6 +993,18 @@
         }
       ]
     },
+    "233a9eeaa40833df": {
+      "source": "仅在模型来源为 Magpie 时生效，全局用于 Agent Review。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 135,
+          "column": 19
+        }
+      ]
+    },
     "23ae7a90b1b9816d": {
       "source": "清理范围",
       "kind": "text",
@@ -964,7 +1012,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 306,
+          "line": 309,
           "column": 24
         }
       ]
@@ -1047,6 +1095,30 @@
         }
       ]
     },
+    "2976ee8ac3b5a086": {
+      "source": "选择 Magpie 模型作为 Auto-Review 分类器时必须先选择模型",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 221,
+          "column": 15
+        }
+      ]
+    },
+    "29b3298df411c5f6": {
+      "source": "Agent Review Magpie 模型",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 139,
+          "column": 24
+        }
+      ]
+    },
     "29fbbef32a6eb58b": {
       "source": "不再显示此广告",
       "kind": "text",
@@ -1068,6 +1140,18 @@
           "file": "features/home/metrics/HomeMetrics.tsx",
           "line": 89,
           "column": 5
+        }
+      ]
+    },
+    "2c2d2521df204053": {
+      "source": "Magpie 模式下 review 输入的 token 上限，实际会按模型窗口自动收敛。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 150,
+          "column": 19
         }
       ]
     },
@@ -1152,12 +1236,12 @@
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 179,
+          "line": 180,
           "column": 81
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 298,
+          "line": 301,
           "column": 22
         },
         {
@@ -1263,7 +1347,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 149,
+          "line": 150,
           "column": 15
         }
       ]
@@ -1413,7 +1497,7 @@
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 241,
+          "line": 244,
           "column": 27
         }
       ]
@@ -1432,18 +1516,6 @@
           "file": "shell/AppLayout.tsx",
           "line": 250,
           "column": 21
-        }
-      ]
-    },
-    "37125ef2e1d707cb": {
-      "source": "服务器地址或完整请求 URL、API Key、模型名称、显示名称和备注不能为空",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/models/CursorSettingsPage.tsx",
-          "line": 390,
-          "column": 123
         }
       ]
     },
@@ -1486,7 +1558,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 308,
+          "line": 311,
           "column": 42
         }
       ]
@@ -1551,7 +1623,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 290,
+          "line": 293,
           "column": 14
         }
       ]
@@ -1580,7 +1652,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 241,
+          "line": 244,
           "column": 39
         }
       ]
@@ -1647,12 +1719,12 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 248,
+          "line": 251,
           "column": 22
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 254,
+          "line": 257,
           "column": 26
         }
       ]
@@ -1734,7 +1806,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 156,
+          "line": 157,
           "column": 66
         }
       ]
@@ -1746,7 +1818,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 274,
+          "line": 277,
           "column": 52
         }
       ]
@@ -2044,6 +2116,30 @@
         }
       ]
     },
+    "4b47dbae97ba938a": {
+      "source": "提示词",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 169,
+          "column": 22
+        }
+      ]
+    },
+    "4c3ad939c1aa977b": {
+      "source": "官方模式保持 Cursor 订阅与计费；Magpie 模式由本地模型完成 review。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 117,
+          "column": 19
+        }
+      ]
+    },
     "4d0680f9efaef147": {
       "source": "未读",
       "kind": "text",
@@ -2087,6 +2183,18 @@
           "file": "features/models/CursorModelEditor.tsx",
           "line": 212,
           "column": 41
+        }
+      ]
+    },
+    "4e799afc8f82384c": {
+      "source": "模型来源",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 116,
+          "column": 20
         }
       ]
     },
@@ -2196,7 +2304,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 177,
+          "line": 178,
           "column": 26
         }
       ]
@@ -2266,6 +2374,30 @@
         }
       ]
     },
+    "5533393d6d33db77": {
+      "source": "服务器地址或完整请求 URL、API Key、模型名称和显示名称不能为空",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/models/CursorSettingsPage.tsx",
+          "line": 390,
+          "column": 100
+        }
+      ]
+    },
+    "55c41944820a4a80": {
+      "source": "Cursor 官方模型",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 125,
+          "column": 43
+        }
+      ]
+    },
     "56432ba297009bdc": {
       "source": "请先初始化 CA",
       "kind": "text",
@@ -2319,20 +2451,8 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 234,
+          "line": 237,
           "column": 78
-        }
-      ]
-    },
-    "5886afc1c71df1fe": {
-      "source": "显示在 Cursor 模型说明中。",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/models/CursorModelEditor.tsx",
-          "line": 161,
-          "column": 69
         }
       ]
     },
@@ -2358,6 +2478,33 @@
         }
       ]
     },
+    "59fa96964fc71594": {
+      "source": "Magpie 模型",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 126,
+          "column": 41
+        },
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 134,
+          "column": 20
+        },
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 256,
+          "column": 41
+        },
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 264,
+          "column": 20
+        }
+      ]
+    },
     "5a284a1a2be8da0e": {
       "source": "从本机旧版配置读取模型；确认前会显示新增和已存在的模型。",
       "kind": "text",
@@ -2365,7 +2512,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 238,
+          "line": 241,
           "column": 21
         }
       ]
@@ -2410,6 +2557,18 @@
           "file": "features/models/CursorModelTestResult.tsx",
           "line": 35,
           "column": 7
+        }
+      ]
+    },
+    "5b2ce7c6aacef591": {
+      "source": "Auto-Review 分类器来源",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 251,
+          "column": 24
         }
       ]
     },
@@ -2460,6 +2619,18 @@
           "file": "shell/AppHeader.tsx",
           "line": 34,
           "column": 18
+        }
+      ]
+    },
+    "5ee0a7f1669b7611": {
+      "source": "Agent Review 上下文预算",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 154,
+          "column": 24
         }
       ]
     },
@@ -2592,6 +2763,23 @@
         }
       ]
     },
+    "621e846d2bce3173": {
+      "source": "请选择模型",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 142,
+          "column": 43
+        },
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 272,
+          "column": 43
+        }
+      ]
+    },
     "621f63a5f08384ac": {
       "source": "缓存读取：{tokens}",
       "kind": "template",
@@ -2678,7 +2866,7 @@
       "refs": [
         {
           "file": "shared/api.ts",
-          "line": 532,
+          "line": 553,
           "column": 43
         }
       ]
@@ -2805,7 +2993,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 100,
+          "line": 101,
           "column": 55
         }
       ]
@@ -2907,6 +3095,18 @@
         }
       ]
     },
+    "6e44af2bae735df1": {
+      "source": "标准（约 100K token）",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 159,
+          "column": 43
+        }
+      ]
+    },
     "6e86570183c3cdd0": {
       "source": "当前已是最新版本",
       "kind": "text",
@@ -2969,8 +3169,20 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 167,
+          "line": 168,
           "column": 16
+        }
+      ]
+    },
+    "77a54d353dfa05e7": {
+      "source": "选择 Magpie 模型作为 Agent Review 时必须先选择模型",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 89,
+          "column": 15
         }
       ]
     },
@@ -2993,7 +3205,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 266,
+          "line": 269,
           "column": 26
         }
       ]
@@ -3017,7 +3229,7 @@
       "refs": [
         {
           "file": "shared/api.ts",
-          "line": 527,
+          "line": 548,
           "column": 43
         }
       ]
@@ -3034,6 +3246,18 @@
         }
       ]
     },
+    "7b469a11c0603759": {
+      "source": "Agent Review 提示词",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 185,
+          "column": 23
+        }
+      ]
+    },
     "7ba2d6728fe2531b": {
       "source": "确认清理",
       "kind": "text",
@@ -3041,7 +3265,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 299,
+          "line": 302,
           "column": 23
         }
       ]
@@ -3108,7 +3332,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 143,
+          "line": 144,
           "column": 83
         }
       ]
@@ -3195,8 +3419,20 @@
       "refs": [
         {
           "file": "shared/api.ts",
-          "line": 461,
+          "line": 482,
           "column": 21
+        }
+      ]
+    },
+    "820b5dd474bd4ef1": {
+      "source": "Auto-Review 只决定动作是否需要手动审批，允许列表仍会生效；官方模式调用失败时会转为手动审批，不会自动放行。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 277,
+          "column": 39
         }
       ]
     },
@@ -3309,6 +3545,18 @@
           "file": "features/settings/ExternalApiSettingsCard.tsx",
           "line": 40,
           "column": 29
+        }
+      ]
+    },
+    "85c46cb4b408c41a": {
+      "source": "Agent Review 设置已保存",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 100,
+          "column": 15
         }
       ]
     },
@@ -3452,7 +3700,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 237,
+          "line": 240,
           "column": 22
         }
       ]
@@ -3579,7 +3827,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 159,
+          "line": 160,
           "column": 7
         }
       ]
@@ -3720,6 +3968,18 @@
           "file": "shared/ui/ModelSelect.tsx",
           "line": 120,
           "column": 44
+        }
+      ]
+    },
+    "98a8579b7536e8cb": {
+      "source": "深入（约 200K token）",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 160,
+          "column": 39
         }
       ]
     },
@@ -3915,7 +4175,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 245,
+          "line": 248,
           "column": 26
         }
       ]
@@ -3951,7 +4211,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 63,
+          "line": 64,
           "column": 34
         }
       ]
@@ -4064,8 +4324,18 @@
           "column": 103
         },
         {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 110,
+          "column": 29
+        },
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 240,
+          "column": 29
+        },
+        {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 180,
+          "line": 181,
           "column": 133
         },
         {
@@ -4115,6 +4385,18 @@
           "file": "features/calls/CallDetails.tsx",
           "line": 59,
           "column": 44
+        }
+      ]
+    },
+    "a3db6d691f0c3b04": {
+      "source": "官方模式忽略模型、预算与提示词设置。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 188,
+          "column": 41
         }
       ]
     },
@@ -4233,6 +4515,18 @@
         }
       ]
     },
+    "a7cfbda39221e764": {
+      "source": "可选，显示在 Cursor 模型说明中；留空时使用显示名称。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/models/CursorModelEditor.tsx",
+          "line": 161,
+          "column": 69
+        }
+      ]
+    },
     "a8036485f9227f2c": {
       "source": "拖动排序",
       "kind": "text",
@@ -4312,18 +4606,6 @@
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
           "line": 59,
           "column": 25
-        }
-      ]
-    },
-    "ac58d0f9a3f8d389": {
-      "source": "请输入模型备注",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/models/CursorModelEditor.tsx",
-          "line": 161,
-          "column": 118
         }
       ]
     },
@@ -4589,7 +4871,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 156,
+          "line": 157,
           "column": 45
         }
       ]
@@ -4615,7 +4897,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 282,
+          "line": 285,
           "column": 22
         }
       ]
@@ -4652,6 +4934,18 @@
         {
           "file": "shell/ads/AdMenu.tsx",
           "line": 88,
+          "column": 24
+        }
+      ]
+    },
+    "b8c9ec2deac694a2": {
+      "source": "Auto-Review Magpie 模型",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 269,
           "column": 24
         }
       ]
@@ -4773,7 +5067,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 283,
+          "line": 286,
           "column": 31
         }
       ]
@@ -4785,7 +5079,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 274,
+          "line": 277,
           "column": 40
         }
       ]
@@ -5071,12 +5365,12 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 165,
+          "line": 166,
           "column": 22
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 171,
+          "line": 172,
           "column": 20
         }
       ]
@@ -5088,7 +5382,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 202,
+          "line": 203,
           "column": 21
         }
       ]
@@ -5117,6 +5411,18 @@
         }
       ]
     },
+    "d1568a54082f9d3b": {
+      "source": "Cursor 官方分类器",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 255,
+          "column": 43
+        }
+      ]
+    },
     "d1a3d72618d1ed27": {
       "source": "所有调用汇总、详细内容和追踪记录都会被删除。模型配置、CA 和应用设置不会受到影响，此操作无法撤销。",
       "kind": "text",
@@ -5124,8 +5430,20 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 158,
+          "line": 159,
           "column": 7
+        }
+      ]
+    },
+    "d1ef215e2443c80c": {
+      "source": "请输入模型备注（可选）",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/models/CursorModelEditor.tsx",
+          "line": 161,
+          "column": 131
         }
       ]
     },
@@ -5492,7 +5810,7 @@
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 318,
+          "line": 321,
           "column": 30
         },
         {
@@ -5756,7 +6074,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 76,
+          "line": 77,
           "column": 17
         }
       ]
@@ -5770,6 +6088,18 @@
           "file": "features/plugins/PluginResourcePanels.tsx",
           "line": 268,
           "column": 43
+        }
+      ]
+    },
+    "e6c9631cee105f13": {
+      "source": "已自定义提示词（保存后生效）",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 170,
+          "column": 42
         }
       ]
     },
@@ -5819,6 +6149,18 @@
         }
       ]
     },
+    "e899ed76439b9e86": {
+      "source": "当前使用默认提示词",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 170,
+          "column": 64
+        }
+      ]
+    },
     "e8b1268c1e3610f2": {
       "source": "已存在",
       "kind": "text",
@@ -5828,6 +6170,18 @@
           "file": "features/models/LegacyModelImport.tsx",
           "line": 71,
           "column": 66
+        }
+      ]
+    },
+    "e99109d3ede6d26c": {
+      "source": "Auto-Review 设置已保存",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 230,
+          "column": 15
         }
       ]
     },
@@ -5850,8 +6204,20 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 162,
+          "line": 163,
           "column": 26
+        }
+      ]
+    },
+    "eae3e9e46f05ccd8": {
+      "source": "Agent Review 模型来源",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 121,
+          "column": 24
         }
       ]
     },
@@ -5900,6 +6266,18 @@
           "file": "features/plugins/PluginManagementPage.tsx",
           "line": 240,
           "column": 20
+        }
+      ]
+    },
+    "ec342aa263bbeeaf": {
+      "source": "Run Mode 选择 Auto-Review 时，每个需要授权的动作由这里选择的分类器判定。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 247,
+          "column": 19
         }
       ]
     },
@@ -5965,7 +6343,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 221,
+          "line": 222,
           "column": 16
         }
       ]
@@ -6076,6 +6454,18 @@
         }
       ]
     },
+    "f511aaa520325c28": {
+      "source": "分类器来源",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 246,
+          "column": 20
+        }
+      ]
+    },
     "f69273dbbebfb3a1": {
       "source": "格式化",
       "kind": "text",
@@ -6126,7 +6516,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 249,
+          "line": 252,
           "column": 21
         }
       ]
@@ -6212,7 +6602,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 189,
+          "line": 190,
           "column": 21
         }
       ]
@@ -6367,6 +6757,18 @@
         }
       ]
     },
+    "fe6acecd802ad7b0": {
+      "source": "仅在分类器来源为 Magpie 时生效，全局用于 Auto-Review 分类。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 265,
+          "column": 19
+        }
+      ]
+    },
     "fe6ec799e02ed9a7": {
       "source": "Token 定价",
       "kind": "text",
@@ -6410,7 +6812,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 309,
+          "line": 312,
           "column": 38
         }
       ]
@@ -6441,8 +6843,18 @@
           "column": 91
         },
         {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 110,
+          "column": 17
+        },
+        {
+          "file": "features/settings/ReviewSettingsCard.tsx",
+          "line": 240,
+          "column": 17
+        },
+        {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 180,
+          "line": 181,
           "column": 121
         },
         {
@@ -6471,17 +6883,17 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 71,
+          "line": 72,
           "column": 46
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 201,
+          "line": 202,
           "column": 22
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 216,
+          "line": 217,
           "column": 58
         }
       ]

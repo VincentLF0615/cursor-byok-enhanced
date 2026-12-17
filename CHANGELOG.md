@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.6 — 2026-12-18
+
+- **新增（桌面设置页的 Agent Review / Auto-Review 配置）**：参考桥接控制台，在「设置」页新增两张卡片，保存后桌面端引擎立即生效，无需重启应用：
+  - **Agent Review**：模型来源（Cursor 官方模型 / Magpie 模型）、Magpie 模型选择（已配置的内置模型与插件模型）、上下文预算（省约 50K / 标准约 100K / 深入约 200K token）、提示词编辑与「恢复默认提示词」（默认文本由引擎下发 `default_instructions`）。官方模式保持 Cursor 订阅与计费；Magpie 模式由所选本地模型完成 review。
+  - **Auto-Review**：分类器来源（Cursor 官方分类器 / Magpie 模型）与 Magpie 模型选择。官方模式调用失败（未订阅 / 401 / 超时等）按 fail-closed 转手动审批，不会自动放行；Auto-Review 只决定动作是否需要手动审批，允许列表仍按原规则生效。
+  - 后端新增 `GET/PUT /__byok-api__/api/settings/agent-review`、`GET/PUT /__byok-api__/api/settings/auto-review`，将配置持久化到 `service_settings`（`agent_review` / `auto_review`）并同步到 CursorHarness、代理路由与 Bugbot/分类器状态；选择 Magpie 时校验必须指定模型。
+  - 审核模型支持三类标识：桌面内置模型 hash、桥接模型的 Magpie catalogue id（`model_id`）与插件模型 ID（`plugin:...`）；Agent Review 的插件模型使用 200K 默认窗口计算预算。
+- **改进（添加模型时「备注」不再必填）**：此前桌面端表单与后端 `normalize_model_input` 都把 `tooltip_data` 当作必填项（原实现要求模型说明非空）。现在备注留空时自动回退为「显示名称」（与旧版配置导入规则一致），备注不参与 model hash，已有模型配置与路由不受影响；表单提示同步改为可选项。
+- **随包引擎升级至 0.2.39**：包含桌面审核设置存储与实时生效、Agent Review/Auto-Review 模型解析扩展，以及模型备注回退。
+- 版本号为 `1.0.6`。
+
+## 0.2.39 — 2026-12-18
+
+- **新增（桌面端审核设置持久化与实时生效）**：`store::settings` 新增 `agent_review` / `auto_review` 配置读写（`AgentReviewConfig` / `AutoReviewConfig`，含 Magpie 模式必须指定模型的校验）；`ControlService` 新增对应 getter/setter 并同步到 `CursorHarness` 与 `TransportRegistry`；桌面控制 API 新增 `GET/PUT /__byok-api__/api/settings/agent-review`（返回内置默认提示词 `default_instructions`）与 `/api/settings/auto-review`。
+- **机制**：`App::new` 在启动时读取已保存配置并传入 `api::router_with_agent_review` 与 `CursorHarness`；`BugbotRegistry` 改为共享 `Arc<RwLock<AgentReviewConfig>>` 句柄，与 TransportRegistry 的 Agent Review 状态同步，运行中切换官方/Magpie 模式即时生效（代理路由、本地 bugbot 路由与 Auto-Review 本地分类端点均读取实时配置）。
+- **改进（审核模型解析）**：Agent Review 与 Auto-Review Magpie 分类器同时接受内置模型 hash、模型 id 与插件模型 ID（`plugin:`）；Agent Review 插件模型以 200K 默认窗口与描述符 `maxOutputTokens` 计算预算（`resolve_review_model`）。
+- **改进（模型备注可选）**：`normalize_model_input` 在 `tooltip_data` 为空时回退为 `display_name`（与旧版配置导入一致），桌面端新增/编辑模型不再要求填写备注；`model_hash` 不含备注字段，已有配置与路由不变。
+- **测试**：新增存储设置持久化/校验单测、空备注回退单测；`cargo test -p cursor-server`（本机 CRLF 检出下跳过 1 个既有模板断言）、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`npm --prefix apps/desktop run check` 均通过。
+- 版本号升至 0.2.39。
+
 ## 0.2.38 — 2026-12-17
 
 - **新增（Auto-Review 分类器接管，issue #34）**：Grok Build（Cursor）Run Mode「Auto-Review」此前不可用；桥接目录的 BYOK 模型未声明分类器支持，且引擎不处理 `aiserver.v1.AiService/ClassifyAgentAutoReview`。

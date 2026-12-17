@@ -165,6 +165,27 @@ export interface CommitSettingsView extends CommitSettings {
   default_prompt: string;
 }
 
+export type AgentReviewMode = "official" | "magpie";
+export type AgentReviewBudget = "economy" | "standard" | "deep";
+
+export interface AgentReviewSettings {
+  mode: AgentReviewMode;
+  model: string;
+  budget: AgentReviewBudget;
+  instructions: string;
+}
+
+export interface AgentReviewSettingsView extends AgentReviewSettings {
+  default_instructions: string;
+}
+
+export type AutoReviewMode = "official" | "magpie";
+
+export interface AutoReviewSettings {
+  mode: AutoReviewMode;
+  model: string;
+}
+
 export interface TokenPricingSettings {
   input_per_million: number;
   output_per_million: number;
@@ -558,6 +579,10 @@ export const api = {
   setDesktopSettings: (settings: DesktopSettings) => request<DesktopSettings>("/settings/desktop", { method: "PUT", body: JSON.stringify(settings) }),
   commitSettings: (locale: Locale) => request<CommitSettingsView>("/settings/commit", { headers: { "accept-language": locale } }),
   setCommitSettings: (settings: CommitSettings) => request<CommitSettingsView>("/settings/commit", { method: "PUT", body: JSON.stringify(settings) }),
+  agentReviewSettings: () => request<AgentReviewSettingsView>("/settings/agent-review"),
+  setAgentReviewSettings: (settings: AgentReviewSettings) => request<AgentReviewSettingsView>("/settings/agent-review", { method: "PUT", body: JSON.stringify(settings) }),
+  autoReviewSettings: () => request<AutoReviewSettings>("/settings/auto-review"),
+  setAutoReviewSettings: (settings: AutoReviewSettings) => request<AutoReviewSettings>("/settings/auto-review", { method: "PUT", body: JSON.stringify(settings) }),
   pricingSettings: () => request<TokenPricingSettings>("/settings/pricing"),
   setPricingSettings: (settings: TokenPricingSettings) => request<TokenPricingSettings>("/settings/pricing", { method: "PUT", body: JSON.stringify(settings) }),
 };

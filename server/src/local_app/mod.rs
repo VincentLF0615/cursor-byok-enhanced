@@ -120,7 +120,10 @@ impl CursorHarness {
     /// local Magpie model. Must be called before the proxy starts; the caller
     /// restarts the engine when the console changes the mode.
     pub fn set_agent_review(&self, config: AgentReviewConfig) {
-        *self.inner.agent_review.write() = config;
+        *self.inner.agent_review.write() = config.clone();
+        if let Some(registry) = self.inner.local_registry.read().as_ref() {
+            registry.set_agent_review(config);
+        }
     }
 
     pub fn agent_review(&self) -> AgentReviewConfig {
@@ -130,7 +133,10 @@ impl CursorHarness {
     /// Selects whether `ClassifyAgentAutoReview` calls are served locally by a
     /// Magpie model. Must be called before the proxy starts.
     pub fn set_auto_review(&self, config: crate::cursor::services::auto_review::AutoReviewConfig) {
-        *self.inner.auto_review.write() = config;
+        *self.inner.auto_review.write() = config.clone();
+        if let Some(registry) = self.inner.local_registry.read().as_ref() {
+            registry.set_auto_review(config);
+        }
     }
 
     pub fn auto_review(&self) -> crate::cursor::services::auto_review::AutoReviewConfig {

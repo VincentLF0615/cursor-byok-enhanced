@@ -22,7 +22,7 @@ use axum::{
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use prost::Message;
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -53,7 +53,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// model; a normal review answer is far below this.
 const MAX_OUTPUT_CHARS: usize = 256 * 1024;
 
-const REVIEW_INSTRUCTIONS: &str = r#"You are a senior code reviewer. Review the provided git diff for real defects: correctness bugs, security issues, resource leaks, race conditions, broken error handling, and violations of the surrounding code's contracts.
+pub const DEFAULT_REVIEW_INSTRUCTIONS: &str = r#"You are a senior code reviewer. Review the provided git diff for real defects: correctness bugs, security issues, resource leaks, race conditions, broken error handling, and violations of the surrounding code's contracts.
 
 You work in rounds and reply with exactly one JSON object per round:
 - To inspect the repository (read-only): {"action":"tool","tool":"read|grep|ls","path":"relative/path","pattern":"regex","glob":"*.rs"}
@@ -147,7 +147,7 @@ const TOOL_UNAVAILABLE_HINT: &str = "The client could not execute the tool. Do n
 
 #[derive(Clone)]
 pub struct BugbotRegistry {
-    config: AgentReviewConfig,
+    config: Arc<RwLock<AgentReviewConfig>>,
     sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<BugbotCommand>>>>,
     /// Last time a review proved that the client does not execute local tools.
     tools_unavailable_at: Arc<Mutex<Option<Instant>>>,
@@ -159,6 +159,12 @@ enum BugbotCommand {
 
 impl BugbotRegistry {
     pub fn new(config: AgentReviewConfig) -> Self {
+        Self::with_state(Arc::new(RwLock::new(config)))
+    }
+
+    /// Shares one live config handle with the transport registry so desktop
+    /// settings can switch Agent Review modes without rebuilding the router.
+    pub fn with_state(config: Arc<RwLock<AgentReviewConfig>>) -> Self {
         Self {
             config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -166,8 +172,12 @@ impl BugbotRegistry {
         }
     }
 
+    pub fn config(&self) -> AgentReviewConfig {
+        self.config.read().clone()
+    }
+
     pub fn local(&self) -> bool {
-        self.config.local()
+        self.config().local()
     }
 
     /// Whether a recent review showed that the client declines tool execution.
@@ -229,7 +239,7 @@ pub async fn sse_handler(
     let receiver = bugbot.subscribe(&request_id.request_id);
     tracing::info!(
         request_id = %request_id.request_id,
-        model = bugbot.config.model,
+        model = bugbot.config().model,
         model_hash = %model_hash,
         input_budget_tokens = budget.input_tokens,
         output_tokens = budget.output_tokens,
@@ -262,22 +272,30 @@ async fn resolve_review_model(
     bugbot: &BugbotRegistry,
     registry: &TransportRegistry,
 ) -> Result<(String, ReviewBudget)> {
-    // The provider routes by model hash; the console names the review model by
-    // its Magpie catalogue id, so resolve it before the session starts.
-    let model = registry
-        .store()
-        .model_by_id(bugbot.config.model.trim())
-        .await?
-        .ok_or_else(|| {
+    let config = bugbot.config();
+    let reference = config.model.trim();
+    if reference.starts_with(crate::plugin::ADAPTER_ID_PREFIX) {
+        let plugins = registry.plugins().ok_or_else(|| {
             crate::Error::Provider(format!(
-                "unknown Agent Review model: {}",
-                bugbot.config.model
+                "Agent Review plugin model {reference} is unavailable"
             ))
         })?;
+        let descriptor = plugins.model_descriptor(reference).await?;
+        let budget = review_budget(None, descriptor.max_output_tokens, config.budget);
+        return Ok((reference.to_owned(), budget));
+    }
+    // The bridge console names a catalogue model by its model id, while the
+    // desktop app selects either a built-in model hash or a plugin model id.
+    // The provider routes built-in models by hash, so resolve both forms.
+    let model = match registry.store().model(reference).await? {
+        Some(model) => Some(model),
+        None => registry.store().model_by_id(reference).await?,
+    }
+    .ok_or_else(|| crate::Error::Provider(format!("unknown Agent Review model: {reference}")))?;
     let budget = review_budget(
         model.context_window_tokens,
         model.max_output_tokens(),
-        bugbot.config.budget,
+        config.budget,
     );
     Ok((model.model_hash, budget))
 }
@@ -319,7 +337,7 @@ pub async fn bidi_handler(
     let receiver = bugbot.subscribe(&request_id);
     tracing::info!(
         request_id = %request_id,
-        model = bugbot.config.model,
+        model = bugbot.config().model,
         model_hash = %model_hash,
         input_budget_tokens = budget.input_tokens,
         output_tokens = budget.output_tokens,
@@ -411,7 +429,7 @@ pub async fn poll_handler(
     let receiver = bugbot.subscribe(&request_id);
     tracing::info!(
         request_id = %request_id,
-        model = bugbot.config.model,
+        model = bugbot.config().model,
         model_hash = %model_hash,
         input_budget_tokens = budget.input_tokens,
         output_tokens = budget.output_tokens,
@@ -490,7 +508,7 @@ fn session_stream(
     budget: ReviewBudget,
     mut receiver: mpsc::UnboundedReceiver<BugbotCommand>,
 ) -> impl tokio_stream::Stream<Item = std::result::Result<Bytes, Infallible>> {
-    let config = bugbot.config.clone();
+    let config = bugbot.config();
     async_stream::stream! {
         let start = tokio::time::timeout(START_TIMEOUT, async {
             while let Some(command) = receiver.recv().await {
@@ -1052,7 +1070,7 @@ async fn call_model_once(
 /// one. The result is capped so a hand-edited config cannot flood the model.
 fn review_instructions(config: &AgentReviewConfig) -> String {
     let text = if config.instructions.trim().is_empty() {
-        REVIEW_INSTRUCTIONS
+        DEFAULT_REVIEW_INSTRUCTIONS
     } else {
         config.instructions.trim()
     };
@@ -2200,7 +2218,7 @@ mod tests {
         assert_eq!(review_instructions(&config), "custom prompt");
         assert_eq!(
             review_instructions(&AgentReviewConfig::default()),
-            REVIEW_INSTRUCTIONS
+            DEFAULT_REVIEW_INSTRUCTIONS
         );
         let config = AgentReviewConfig {
             instructions: "x".repeat(MAX_INSTRUCTIONS_CHARS + 100),

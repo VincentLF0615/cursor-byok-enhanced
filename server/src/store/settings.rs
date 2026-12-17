@@ -14,6 +14,8 @@ const COMMIT_SETTINGS_KEY: &str = "commit_settings";
 const CURSOR_TAKEOVER_ENABLED_KEY: &str = "cursor_takeover_enabled";
 const PRICING_SETTINGS_KEY: &str = "token_pricing";
 const EXTERNAL_API_SETTINGS_KEY: &str = "external_api";
+const AGENT_REVIEW_SETTINGS_KEY: &str = "agent_review";
+const AUTO_REVIEW_SETTINGS_KEY: &str = "auto_review";
 // Hash of the model selected by the bridge connection. It stays the explicit
 // default model even when the catalogue order comes from the console's
 // modelOrder instead of pinning the selected model to the first row.
@@ -535,6 +537,87 @@ impl Store {
         Ok(settings)
     }
 
+    pub async fn agent_review_settings(
+        &self,
+    ) -> Result<crate::cursor::services::bugbot::AgentReviewConfig> {
+        let value = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM service_settings WHERE setting_key = ?",
+        )
+        .bind(AGENT_REVIEW_SETTINGS_KEY)
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .unwrap_or_else(|| Ok(crate::cursor::services::bugbot::AgentReviewConfig::default()))
+    }
+
+    pub async fn set_agent_review_settings(
+        &self,
+        mut settings: crate::cursor::services::bugbot::AgentReviewConfig,
+    ) -> Result<crate::cursor::services::bugbot::AgentReviewConfig> {
+        settings.model = settings.model.trim().to_owned();
+        settings.instructions = settings.instructions.trim().to_owned();
+        if settings.mode == crate::cursor::services::bugbot::AgentReviewMode::Magpie
+            && settings.model.is_empty()
+        {
+            return Err(crate::Error::Config(
+                "Agent Review model is required when using Magpie".into(),
+            ));
+        }
+        let value_json = serde_json::to_string(&settings)?;
+        let _write = self.writes.lock().await;
+        sqlx::query(
+            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(AGENT_REVIEW_SETTINGS_KEY)
+        .bind(value_json)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(settings)
+    }
+
+    pub async fn auto_review_settings(
+        &self,
+    ) -> Result<crate::cursor::services::auto_review::AutoReviewConfig> {
+        let value = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM service_settings WHERE setting_key = ?",
+        )
+        .bind(AUTO_REVIEW_SETTINGS_KEY)
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .unwrap_or_else(|| {
+                Ok(crate::cursor::services::auto_review::AutoReviewConfig::default())
+            })
+    }
+
+    pub async fn set_auto_review_settings(
+        &self,
+        mut settings: crate::cursor::services::auto_review::AutoReviewConfig,
+    ) -> Result<crate::cursor::services::auto_review::AutoReviewConfig> {
+        settings.model = settings.model.trim().to_owned();
+        if settings.mode == crate::cursor::services::auto_review::AutoReviewMode::Magpie
+            && settings.model.is_empty()
+        {
+            return Err(crate::Error::Config(
+                "Auto-Review classifier model is required when using Magpie".into(),
+            ));
+        }
+        let value_json = serde_json::to_string(&settings)?;
+        let _write = self.writes.lock().await;
+        sqlx::query(
+            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(AUTO_REVIEW_SETTINGS_KEY)
+        .bind(value_json)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(settings)
+    }
+
     /// Selected model hash for the headless bridge. `None` when absent (for
     /// example the desktop app, which has no connection.json selection) so
     /// callers fall back to the first catalogue row.
@@ -754,6 +837,72 @@ mod tests {
                 .await
                 .unwrap(),
             settings
+        );
+    }
+    #[tokio::test]
+    async fn agent_and_auto_review_settings_persist_and_validate() {
+        use crate::cursor::services::{
+            auto_review::{AutoReviewConfig, AutoReviewMode},
+            bugbot::{AgentReviewBudget, AgentReviewConfig, AgentReviewMode},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+
+        assert_eq!(
+            store.agent_review_settings().await.unwrap(),
+            AgentReviewConfig::default()
+        );
+        assert_eq!(
+            store.auto_review_settings().await.unwrap(),
+            AutoReviewConfig::default()
+        );
+
+        assert!(store
+            .set_agent_review_settings(AgentReviewConfig {
+                mode: AgentReviewMode::Magpie,
+                model: "  ".into(),
+                budget: AgentReviewBudget::Standard,
+                instructions: String::new(),
+            })
+            .await
+            .is_err());
+        assert!(store
+            .set_auto_review_settings(AutoReviewConfig {
+                mode: AutoReviewMode::Magpie,
+                model: String::new(),
+            })
+            .await
+            .is_err());
+
+        let agent = AgentReviewConfig {
+            mode: AgentReviewMode::Magpie,
+            model: "  model-a  ".into(),
+            budget: AgentReviewBudget::Deep,
+            instructions: "  custom instructions  ".into(),
+        };
+        let saved_agent = store.set_agent_review_settings(agent).await.unwrap();
+        assert_eq!(saved_agent.model, "model-a");
+        assert_eq!(saved_agent.instructions, "custom instructions");
+        assert_eq!(saved_agent.budget, AgentReviewBudget::Deep);
+        assert_eq!(store.agent_review_settings().await.unwrap(), saved_agent);
+
+        let auto = AutoReviewConfig {
+            mode: AutoReviewMode::Magpie,
+            model: "  model-b  ".into(),
+        };
+        let saved_auto = store.set_auto_review_settings(auto).await.unwrap();
+        assert_eq!(saved_auto.model, "model-b");
+        assert_eq!(saved_auto.mode, AutoReviewMode::Magpie);
+        assert_eq!(
+            Store::connect(&url)
+                .await
+                .unwrap()
+                .auto_review_settings()
+                .await
+                .unwrap(),
+            saved_auto
         );
     }
 }

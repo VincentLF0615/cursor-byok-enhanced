@@ -45,6 +45,7 @@ struct RegistryInner {
     conversations: ConversationRegistry,
     provider: Arc<dyn Provider>,
     auto_review: crate::cursor::services::auto_review::AutoReviewState,
+    agent_review: Arc<parking_lot::RwLock<crate::cursor::services::bugbot::AgentReviewConfig>>,
 }
 
 #[derive(Clone)]
@@ -138,6 +139,9 @@ impl TransportRegistry {
                 plugins,
                 provider,
                 auto_review,
+                agent_review: Arc::new(parking_lot::RwLock::new(
+                    crate::cursor::services::bugbot::AgentReviewConfig::default(),
+                )),
             }),
         }
     }
@@ -153,6 +157,17 @@ impl TransportRegistry {
 
     pub fn set_auto_review(&self, config: crate::cursor::services::auto_review::AutoReviewConfig) {
         self.inner.auto_review.set_config(config);
+    }
+
+    /// Shared Agent Review config handle used by the bugbot routes.
+    pub fn agent_review_state(
+        &self,
+    ) -> Arc<parking_lot::RwLock<crate::cursor::services::bugbot::AgentReviewConfig>> {
+        self.inner.agent_review.clone()
+    }
+
+    pub fn set_agent_review(&self, config: crate::cursor::services::bugbot::AgentReviewConfig) {
+        *self.inner.agent_review.write() = config;
     }
 
     /// The provider shared with conversation runs; Agent Review reuses it for

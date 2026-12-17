@@ -1,4 +1,7 @@
 import type {
+  AgentReviewSettings,
+  AgentReviewSettingsView,
+  AutoReviewSettings,
   CallDetail,
   CursorHarnessStatus,
   ExternalApiSettings,
@@ -97,6 +100,15 @@ let proxySettings: ProxySettings = {
 };
 let tabSettings: TabSettings = { mode: "public", address: "" };
 let storage: StatisticsStorage = { call_count: calls.length, trace_count: calls.length };
+const defaultAgentReviewInstructions = "You are a senior code reviewer. Review the provided git diff for real defects and reply with one JSON object per round.";
+let agentReviewSettings: AgentReviewSettingsView = {
+  mode: "official",
+  model: "",
+  budget: "standard",
+  instructions: "",
+  default_instructions: defaultAgentReviewInstructions,
+};
+let autoReviewSettings: AutoReviewSettings = { mode: "official", model: "" };
 
 export function installDemoApi() {
   const nativeFetch = window.fetch.bind(window);
@@ -171,6 +183,21 @@ export function installDemoApi() {
     if (path === "/settings/tab") {
       tabSettings = body as TabSettings;
       return json(tabSettings);
+    }
+    if (path === "/settings/agent-review" && method === "GET") return json(agentReviewSettings);
+    if (path === "/settings/agent-review") {
+      const next = body as Partial<AgentReviewSettings>;
+      agentReviewSettings = {
+        ...agentReviewSettings,
+        ...next,
+        default_instructions: defaultAgentReviewInstructions,
+      };
+      return json(agentReviewSettings);
+    }
+    if (path === "/settings/auto-review" && method === "GET") return json(autoReviewSettings);
+    if (path === "/settings/auto-review") {
+      autoReviewSettings = body as AutoReviewSettings;
+      return json(autoReviewSettings);
     }
     if (path === "/settings/desktop" && method === "GET") return json({ silent_start: false, show_dock_icon: true });
     if (path === "/settings/desktop") return json(body);

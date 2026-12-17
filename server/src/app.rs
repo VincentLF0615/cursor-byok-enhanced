@@ -31,6 +31,8 @@ pub struct App {
 impl App {
     pub async fn new(mut config: Config) -> Result<Self> {
         let store = Store::connect(&config.database_url).await?;
+        let agent_review = store.agent_review_settings().await?;
+        let auto_review = store.auto_review_settings().await?;
         if config.use_persisted_ports {
             config
                 .listen_addr
@@ -81,7 +83,16 @@ impl App {
         )?;
         let harness = control.cursor_harness().clone();
         harness.set_transport_registry(registry.clone());
-        let mut router = api::router(registry.clone(), clients)?.merge(byok);
+        harness.set_agent_review(agent_review.clone());
+        harness.set_auto_review(auto_review.clone());
+        let mut router = api::router_with_agent_review(
+            registry.clone(),
+            clients,
+            agent_review,
+            auto_review,
+            None,
+        )?
+        .merge(byok);
         router = match &config.console {
             Some(ConsoleSource::Directory(directory)) => {
                 router.merge(control::web_router(control.clone(), directory))

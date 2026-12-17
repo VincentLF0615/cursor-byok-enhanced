@@ -774,6 +774,36 @@ impl ControlService {
     ) -> Result<TokenPricingSettings> {
         self.store.set_pricing_settings(settings).await
     }
+
+    pub async fn agent_review_settings(
+        &self,
+    ) -> Result<crate::cursor::services::bugbot::AgentReviewConfig> {
+        self.store.agent_review_settings().await
+    }
+
+    pub async fn set_agent_review_settings(
+        &self,
+        settings: crate::cursor::services::bugbot::AgentReviewConfig,
+    ) -> Result<crate::cursor::services::bugbot::AgentReviewConfig> {
+        let saved = self.store.set_agent_review_settings(settings).await?;
+        self.cursor_harness.set_agent_review(saved.clone());
+        Ok(saved)
+    }
+
+    pub async fn auto_review_settings(
+        &self,
+    ) -> Result<crate::cursor::services::auto_review::AutoReviewConfig> {
+        self.store.auto_review_settings().await
+    }
+
+    pub async fn set_auto_review_settings(
+        &self,
+        settings: crate::cursor::services::auto_review::AutoReviewConfig,
+    ) -> Result<crate::cursor::services::auto_review::AutoReviewConfig> {
+        let saved = self.store.set_auto_review_settings(settings).await?;
+        self.cursor_harness.set_auto_review(saved.clone());
+        Ok(saved)
+    }
 }
 
 fn call_route(run_id: &str) -> &'static str {

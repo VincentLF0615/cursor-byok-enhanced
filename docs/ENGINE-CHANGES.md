@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.38**，对应插件 `0.2.88`。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.39**，对应插件 `0.2.88`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -116,7 +116,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.38
+  --version          → 输出 0.2.39
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -136,7 +136,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.38`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.39`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -370,6 +370,21 @@ is_background =
 
 ---
 
+## 9. 桌面端审核设置与模型备注
+
+### 9.1 审核设置持久化与实时生效（0.2.39）
+
+- **配置**：`store::settings` 新增 `agent_review` / `auto_review` 两行（`AgentReviewConfig` / `AutoReviewConfig`），`ControlService` 提供读写并校验 Magpie 模式必须指定模型；控制 API 提供 `GET/PUT /__byok-api__/api/settings/agent-review`（附带引擎内置提示词 `default_instructions`）与 `GET/PUT /__byok-api__/api/settings/auto-review`。
+- **启动注入**：`App::new` 读取配置后设置到 `CursorHarness`（代理路由、`request_context_parts` 分类器配置）与 `api::router_with_agent_review`（本地 Agent Review / Auto-Review 状态）。
+- **实时生效**：`BugbotRegistry` 的配置改为 `Arc<RwLock<AgentReviewConfig>>`，与 `TransportRegistry` 共享；`CursorHarness::set_agent_review/set_auto_review` 同时更新代理与注册表状态，桌面端保存设置后无需重启。
+- **模型解析**：Agent Review 与 Auto-Review Magpie 分类器依次识别插件模型 ID（`plugin:`）、内置模型 hash 与模型 id（桥接 catalogue id）；Agent Review 插件模型使用默认 200K 窗口与描述符 `maxOutputTokens` 计算预算。
+
+### 9.2 模型备注可选
+
+`normalize_model_input` 在 `tooltip_data` 为空时回退为 `display_name`（与 `store::legacy_config` 导入一致）。`model_hash` 原本不包含备注字段，因此已有模型的 hash、路由与统计不受影响；桌面端表单取消备注必填校验。
+
+---
+
 ## 8. 测试
 
 新增或调整的测试（均可通过 `cargo test -p cursor-server` 执行）：
@@ -387,6 +402,7 @@ is_background =
 | `model/projection`、`run/compaction` | 只保留最新 request-context、紧凑投影满足预算 |
 | `checkpoint`、`tests/interrupt` | 完成状态回写、`request_context_override` 字段兼容 |
 | `services/auto_review`、`tools`、`tests/auto_review` | 分类器配置/目标/上下文/结果映射、工具编码与派发、官方转发、本地端点、无内联上下文加载 |
+| `store::settings`、`model::configuration` | 审核设置持久化/校验、空备注回退显示名称 |
 
 `server/examples/magpie_smoke.rs` 是显式实时冒烟测试：`cargo run --example magpie_smoke -- <proxy-url> <model-hash>`，经本地 TLS 代理走 `BidiAppend` / `RunSSE` → Cursor → Magpie → 模型，并校验回复文本。
 

@@ -56,12 +56,13 @@ pub fn router_with_agent_review(
     upstream: Option<String>,
 ) -> Result<Router> {
     registry.set_auto_review(auto_review);
+    registry.set_agent_review(agent_review);
     let proxy = match upstream {
         Some(upstream) => CursorProxy::with_upstream(clients, upstream),
         None => CursorProxy::cursor(clients),
     };
     let knowledge = knowledge::KnowledgeService::managed()?;
-    let bugbot = BugbotRegistry::new(agent_review);
+    let bugbot = BugbotRegistry::with_state(registry.agent_review_state());
     Ok(router_with_proxy(registry, proxy, knowledge, bugbot))
 }
 

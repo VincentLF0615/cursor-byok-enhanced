@@ -21,7 +21,7 @@ use axum::http::HeaderMap;
 use futures_util::StreamExt;
 use parking_lot::RwLock;
 use prost::Message;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +35,7 @@ use crate::{
         ProjectedMessage, PromptSpec, Role,
     },
     network::NetworkClients,
+    plugin::ADAPTER_ID_PREFIX,
     provider::{ModelEvent, Provider},
     store::Store,
     Error, Result,
@@ -79,7 +80,7 @@ Rules:
 
 /// How the console selected the Auto-Review classifier; read once when the
 /// engine starts and changed by restarting the engine.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AutoReviewMode {
     #[default]
@@ -87,7 +88,7 @@ pub enum AutoReviewMode {
     Magpie,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AutoReviewConfig {
     #[serde(default)]
     pub mode: AutoReviewMode,
@@ -725,11 +726,23 @@ pub async fn classify_magpie(
     workspace_paths: &[String],
 ) -> Result<pb::SmartModeClassifierResult> {
     let started = Instant::now();
-    let model = store.model_by_id(model_id).await?.ok_or_else(|| {
-        Error::Provider(format!("unknown Auto-Review classifier model: {model_id}"))
-    })?;
+    // The bridge console names a catalogue model by its model id, while the
+    // desktop app selects either a built-in model hash or a plugin model id.
+    // Resolve all three forms to what the provider router expects.
+    let reference = model_id.trim();
+    let model_hash = if reference.starts_with(ADAPTER_ID_PREFIX) {
+        reference.to_owned()
+    } else if let Some(model) = store.model(reference).await? {
+        model.model_hash
+    } else if let Some(model) = store.model_by_id(reference).await? {
+        model.model_hash
+    } else {
+        return Err(Error::Provider(format!(
+            "unknown Auto-Review classifier model: {reference}"
+        )));
+    };
     let prompt = classifier_prompt(args, workspace_paths);
-    let mut model_spec = ModelSpec::new(model.model_hash);
+    let mut model_spec = ModelSpec::new(model_hash);
     model_spec.max_output_tokens = Some(MAGPIE_MAX_OUTPUT_TOKENS);
     // Classifier calls are recorded in `llm_calls` under a globally unique
     // call id; clients may classify the same tool call id more than once

@@ -5,9 +5,9 @@
 //! locally with a Magpie model; the session plumbing lands in a later step,
 //! so until then `local()` only steers routing and the upstream fallback in
 //! `bidi_handler` still keeps official sessions working.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentReviewMode {
     #[default]
@@ -26,7 +26,7 @@ impl AgentReviewMode {
 
 /// How much review context the engine may send to the model. The values are
 /// input token ceilings; the model window can still lower them.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentReviewBudget {
     Economy,
@@ -53,7 +53,7 @@ impl AgentReviewBudget {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AgentReviewConfig {
     #[serde(default)]
     pub mode: AgentReviewMode,

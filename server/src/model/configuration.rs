@@ -216,7 +216,13 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
         .map(String::from);
     let base_url = normalize_request_url(&input.base_url)?;
     let api_key = required(&input.api_key, "model API key")?;
-    let tooltip_data = required(&input.tooltip_data, "model tooltip")?;
+    // 备注为空时沿用显示名称，与旧版配置导入的回退规则保持一致。
+    let tooltip = input.tooltip_data.trim();
+    let tooltip_data = if tooltip.is_empty() {
+        display_name.clone()
+    } else {
+        tooltip.to_owned()
+    };
     let model_id = required(&input.model_id, "model id")?;
     let reasoning_effort = normalize_effort(input.reasoning_effort.as_deref(), true)?;
     let anthropic_thinking_effort = match input.model_type {
@@ -509,6 +515,18 @@ mod tests {
         config.configure(&mut spec);
         assert!(!spec.reasoning.enabled);
         assert_eq!(spec.reasoning.effort, None);
+    }
+
+    #[test]
+    fn empty_model_remark_falls_back_to_display_name() {
+        let mut input = anthropic_input(None);
+        input.tooltip_data = "   ".into();
+        let normalized = normalize_model_input(&input).unwrap();
+        assert_eq!(normalized.tooltip_data, "Probe");
+
+        input.tooltip_data = "自定义备注".into();
+        let normalized = normalize_model_input(&input).unwrap();
+        assert_eq!(normalized.tooltip_data, "自定义备注");
     }
 
     #[test]
