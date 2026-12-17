@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.37**，对应插件 `0.2.86`。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.38**，对应插件 `0.2.88`。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -90,6 +90,22 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 **测试**：`connect` 拆帧/解压单测、`local_app::agent_stream` 本地 h2 流与官方透传单测、`bugbot` 轮询包装单测、`server_config` 协议档位单测，以及 `server/tests/protocol_modes.rs` 的 RunPoll 本地/上游端到端用例。
 
+
+### 1.8 Auto-Review 分类器接管（issue #34）
+
+**现象**：Grok Build（Cursor）3.35.4 的 Run Mode「Auto-Review」需要服务端在每次执行 Shell、MCP、fetch_mcp_resource、WebFetch 前调用分类器；桥接目录里的 BYOK 模型没有声明分类器支持，客户端不显示/不启用 Auto-Review，且桥接原本没有处理 `aiserver.v1.AiService/ClassifyAgentAutoReview`。
+
+**机制**：
+
+- `cursor/services/model_catalog.rs`：本地与插件模型在 `AvailableModel` 写入 `supports_smart_mode_classifier = true`（tag 45），客户端 `hasSmartModeClassifierModel()` 允许选择 Auto-Review。
+- `cursor/services/auto_review.rs`：从 `RequestContext.env.smart_mode_classifier_auto_mode_enabled == true` 激活；构造 `SmartModeClassifierArgs`（Shell / MCP / fetch_mcp_resource / WebFetch 目标、工作区路径、project/user/admin auto-run instructions、最近 2 条 user/assistant 对话，8K 字符上限）。官方模式使用当前 Run 捕获的 Cursor 请求头（`authorization`/`user-agent`/`x-client-key`/`x-cursor-*`）调用 `https://api2.cursor.sh/aiserver.v1.AiService/ClassifyAgentAutoReview`（10 秒超时）；Magpie 模式用控制台指定的模型本地分类（15 秒超时，JSON `{"decision":"ALLOW|BLOCK","reason"}`）。任何错误、空结果或非 ALLOW 判定均按 fail-closed 返回手动审批。
+- `cursor/tools/codec/*`：ALLOW 写 `skip_approval=true` + `smart_mode_classifier_allowed=true`；BLOCK 写 `smart_mode_approval{request_id, reason}`（ShellArgs / McpArgs / fetch_mcp_resource / WebFetch）。
+- `api/cursor/auto_review.rs`：Magpie 模式下本地响应 `POST /aiserver.v1.AiService/ClassifyAgentAutoReview`（覆盖 managed-local / 私有推理客户端直连），官方模式透传上游；`local_app/proxy.rs` 仅在 Magpie 模式下把该路径路由到本地。
+- `cursor/compile/context.rs` / `cursor/services/context_sync.rs`：`UserMessageAction` / `ExecutePlanAction` 既无内联 `RequestContext` 也无 `request_context_parts` 时，通过 exec 协议 `RequestContextArgs` 向客户端请求上下文（10 秒超时回退默认上下文），修复 headless CLI 不带上下文导致 Auto-Review 不启用；`ResumeAction` 保持原行为；同步补齐 blob 模式刷新时的 `env` 与 auto-run 权限字段。
+- `classify_magpie` 的 `llm_calls.call_id` 使用 UUID，避免同一 `tool_call_id` 重复分类触发唯一约束。
+
+**测试**：`server/tests/auto_review.rs`（本地 Magpie 分类、失败 fail-closed、官方转发与鉴权头保留、无内联上下文请求上下文并应用 Magpie 审核）及 `cursor/tools` 派发/编码单测；真实 Grok Build 3.35.4 界面验证官方与 Magpie 的允许/拦截流程。
+
 ---
 
 ## 2. 无头入口与生命周期
@@ -100,7 +116,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.36
+  --version          → 输出 0.2.38
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -120,7 +136,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.36`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.38`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -370,6 +386,7 @@ is_background =
 | `tools/.../render` | 同步 / 模型意图 / 客户端 background_reason 三种组合 |
 | `model/projection`、`run/compaction` | 只保留最新 request-context、紧凑投影满足预算 |
 | `checkpoint`、`tests/interrupt` | 完成状态回写、`request_context_override` 字段兼容 |
+| `services/auto_review`、`tools`、`tests/auto_review` | 分类器配置/目标/上下文/结果映射、工具编码与派发、官方转发、本地端点、无内联上下文加载 |
 
 `server/examples/magpie_smoke.rs` 是显式实时冒烟测试：`cargo run --example magpie_smoke -- <proxy-url> <model-hash>`，经本地 TLS 代理走 `BidiAppend` / `RunSSE` → Cursor → Magpie → 模型，并校验回复文本。
 

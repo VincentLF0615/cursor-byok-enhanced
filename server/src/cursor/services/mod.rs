@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod analytics;
+pub mod auto_review;
 pub mod blob_sync;
 pub mod bugbot;
 pub mod commit_message;

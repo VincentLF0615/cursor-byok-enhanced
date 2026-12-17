@@ -90,6 +90,7 @@ struct Inner {
     backend_addr: RwLock<Option<SocketAddr>>,
     tab_mode: Arc<RwLock<TabMode>>,
     agent_review: Arc<RwLock<AgentReviewConfig>>,
+    auto_review: Arc<RwLock<crate::cursor::services::auto_review::AutoReviewConfig>>,
     /// Shared with the MITM proxy so HTTP/2 bidi `AgentService/Run` streams
     /// can be served locally without bouncing through the HTTP/1 backend.
     local_registry: RwLock<Option<TransportRegistry>>,
@@ -106,6 +107,9 @@ impl CursorHarness {
                 backend_addr: RwLock::new(None),
                 tab_mode: Arc::new(RwLock::new(TabMode::default())),
                 agent_review: Arc::new(RwLock::new(AgentReviewConfig::default())),
+                auto_review: Arc::new(RwLock::new(
+                    crate::cursor::services::auto_review::AutoReviewConfig::default(),
+                )),
                 local_registry: RwLock::new(None),
                 proxy: Mutex::new(ProxyRuntime::default()),
             }),
@@ -121,6 +125,16 @@ impl CursorHarness {
 
     pub fn agent_review(&self) -> AgentReviewConfig {
         self.inner.agent_review.read().clone()
+    }
+
+    /// Selects whether `ClassifyAgentAutoReview` calls are served locally by a
+    /// Magpie model. Must be called before the proxy starts.
+    pub fn set_auto_review(&self, config: crate::cursor::services::auto_review::AutoReviewConfig) {
+        *self.inner.auto_review.write() = config;
+    }
+
+    pub fn auto_review(&self) -> crate::cursor::services::auto_review::AutoReviewConfig {
+        self.inner.auto_review.read().clone()
     }
 
     pub fn set_backend_addr(&self, addr: SocketAddr) {
@@ -161,6 +175,7 @@ impl CursorHarness {
                 requested_port,
                 self.inner.tab_mode.clone(),
                 self.inner.agent_review.clone(),
+                self.inner.auto_review.clone(),
                 registry,
             )
             .await?;
@@ -286,6 +301,7 @@ impl CursorHarness {
                 requested_port,
                 self.inner.tab_mode.clone(),
                 self.inner.agent_review.clone(),
+                self.inner.auto_review.clone(),
                 registry,
             )
             .await?;

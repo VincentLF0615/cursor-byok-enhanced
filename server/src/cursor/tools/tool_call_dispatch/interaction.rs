@@ -14,10 +14,14 @@ use crate::cursor::tools::{
     tool_call_result::{self as result, ToolResultSender},
 };
 
-pub(super) async fn start(runtime: &CursorToolRuntime, call: &ToolCall) -> Result<ToolStart> {
+pub(super) async fn start(
+    runtime: &CursorToolRuntime,
+    call: &ToolCall,
+    review: Option<&crate::cursor::services::auto_review::ReviewDecision>,
+) -> Result<ToolStart> {
     let id = runtime.reserve_interaction(call).await?;
     Ok(ToolStart {
-        messages: vec![interaction::tool_query(id, call)?],
+        messages: vec![interaction::tool_query(id, call, review)?],
         completion: None,
     })
 }

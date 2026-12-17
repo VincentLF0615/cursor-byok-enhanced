@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.37`，发布标签 `engine-0.2.37`
+- 当前引擎版本：`0.2.38`，发布标签 `engine-0.2.38`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.37 -m "cursor-byok-enhanced engine 0.2.37"
+git tag -a engine-0.2.38 -m "cursor-byok-enhanced engine 0.2.38"
 git push origin main
-git push origin engine-0.2.37
+git push origin engine-0.2.38
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.37
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.37 --depth 1 \
+git clone --branch engine-0.2.38 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.38` | `0.2.88` | Auto-Review 分类器接管（官方直通 + Magpie 本地分类 + 本地 `ClassifyAgentAutoReview` 端点），模型目录声明 `supports_smart_mode_classifier`，无上下文 Run 通过 exec 协议取上下文（issue #34） |
 | `0.2.37` | `0.2.86` | 关闭 `nal_websocket_client` gate 并对 `/agent/v1/run` WebSocket 升级返回 426，修复 Grok Build 3.34.23/3.35.4 在 HTTP/1.1 下「正在重新连接…」（issue #32 / #33） |
 | `0.2.36` | `0.2.85` | 发布体积优化：release 配置 `strip = "symbols"` + `lto = "thin"` + `codegen-units = 1`；统一加密后端为 ring（移除 `aws-lc-rs`/`aws-lc-sys`）；插件发布资产改为 gzip 压缩分发 |
 | `0.2.35` | `0.2.84` | 无模型待机启动：引擎允许空模型目录与空选中模型，首次安装未配置供应商模型时也可启动并挂代理，模型出现后热更新 |

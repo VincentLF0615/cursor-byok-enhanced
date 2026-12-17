@@ -44,6 +44,7 @@ struct RegistryInner {
     plugins: Option<PluginRegistry>,
     conversations: ConversationRegistry,
     provider: Arc<dyn Provider>,
+    auto_review: crate::cursor::services::auto_review::AutoReviewState,
 }
 
 #[derive(Clone)]
@@ -115,6 +116,7 @@ impl TransportRegistry {
         plugins: Option<PluginRegistry>,
         local_rules_dir: Option<std::path::PathBuf>,
     ) -> Self {
+        let auto_review = crate::cursor::services::auto_review::AutoReviewState::new(store.clone());
         Self {
             inner: Arc::new(RegistryInner {
                 local: Mutex::new(HashMap::new()),
@@ -129,17 +131,28 @@ impl TransportRegistry {
                     compiler,
                     web_cache.clone(),
                     local_rules_dir,
+                    auto_review.clone(),
                 ),
                 store,
                 web_cache,
                 plugins,
                 provider,
+                auto_review,
             }),
         }
     }
 
     pub fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    /// Shared Auto-Review classifier state (config + Cursor HTTP clients).
+    pub fn auto_review(&self) -> crate::cursor::services::auto_review::AutoReviewState {
+        self.inner.auto_review.clone()
+    }
+
+    pub fn set_auto_review(&self, config: crate::cursor::services::auto_review::AutoReviewConfig) {
+        self.inner.auto_review.set_config(config);
     }
 
     /// The provider shared with conversation runs; Agent Review reuses it for

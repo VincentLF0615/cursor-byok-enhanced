@@ -33,6 +33,10 @@ struct Connection {
     // the plugin never changes review behaviour until the user opts in.
     #[serde(default, rename = "agentReview")]
     agent_review: Option<cursor_server::cursor::services::bugbot::AgentReviewConfig>,
+    // Auto-Review classifier source selected in the bridge console. Absent
+    // means the official Cursor classifier (`ClassifyAgentAutoReview`).
+    #[serde(default, rename = "autoReview")]
+    auto_review: Option<cursor_server::cursor::services::auto_review::AutoReviewConfig>,
 }
 #[derive(Deserialize)]
 struct BridgeModel {
@@ -107,7 +111,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
                 "context_window_tokens":m.context.filter(|v| *v > 0),
-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.37"}
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.38"}
             });
             if let Some(endpoint) = openai_endpoint {
                 value["openai_endpoint"] = json!(endpoint);
@@ -161,11 +165,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.37");
+        println!("0.2.38");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.37\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.38\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -185,6 +189,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent_review = serde_json::from_slice::<Connection>(&contents)
         .ok()
         .and_then(|connection| connection.agent_review)
+        .unwrap_or_default();
+    let auto_review = serde_json::from_slice::<Connection>(&contents)
+        .ok()
+        .and_then(|connection| connection.auto_review)
         .unwrap_or_default();
     let BridgeCatalogue {
         inputs,
@@ -244,8 +252,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 额外路由。
     let merge_official_models =
         std::env::var("CURSOR_BRIDGE_OFFICIAL_MODELS").as_deref() == Ok("1");
-    let mut router =
-        api::router_with_agent_review(registry.clone(), clients, agent_review.clone(), None)?;
+    let mut router = api::router_with_agent_review(
+        registry.clone(),
+        clients,
+        agent_review.clone(),
+        auto_review.clone(),
+        None,
+    )?;
     if !merge_official_models {
         router = router.layer(axum::Extension(
             cursor_server::cursor::services::model_catalog::LocalCatalogOnly,
@@ -254,6 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(merge_official_models, "model catalogue mode");
     let harness = CursorHarness::new(store.clone())?;
     harness.set_agent_review(agent_review);
+    harness.set_auto_review(auto_review);
     harness.set_backend_addr(address);
     harness.set_transport_registry(registry.clone());
     let proxy = harness.start_proxy_only().await?;

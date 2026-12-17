@@ -17,7 +17,9 @@ mod tool_call_dispatch;
 pub(crate) mod tool_call_result;
 
 use crate::{
+    cursor::services::auto_review::{self, AutoReviewState, ReviewDecision},
     model::{CanonicalMessage, MessageContent, Role, ToolCall},
+    provider::Provider,
     search::{WebCache, WebFetch, WebSearch},
     store::Store,
     Error, Result,
@@ -35,6 +37,8 @@ pub struct ToolDispatcher {
     search: WebSearch,
     fetch: WebFetch,
     store: Option<Store>,
+    provider: Option<Arc<dyn Provider>>,
+    auto_review: Option<AutoReviewState>,
     edit_schedule: Arc<Mutex<EditSchedule>>,
 }
 
@@ -64,6 +68,8 @@ impl ToolDispatcher {
             search: WebSearch::built_in(),
             fetch: WebFetch::built_in(),
             store: None,
+            provider: None,
+            auto_review: None,
             edit_schedule: Arc::new(Mutex::new(EditSchedule::default())),
         }
     }
@@ -73,6 +79,8 @@ impl ToolDispatcher {
         results: ToolResultSender,
         store: Store,
         web_cache: WebCache,
+        provider: Arc<dyn Provider>,
+        auto_review: AutoReviewState,
     ) -> Self {
         Self {
             runtime,
@@ -80,6 +88,8 @@ impl ToolDispatcher {
             search: WebSearch::managed(store.clone()),
             fetch: WebFetch::managed(store.clone(), web_cache),
             store: Some(store),
+            provider: Some(provider),
+            auto_review: Some(auto_review),
             edit_schedule: Arc::new(Mutex::new(EditSchedule::default())),
         }
     }
@@ -118,6 +128,7 @@ impl ToolDispatcher {
                     }
                 }
             };
+            let review = self.review_call(call, dynamic_mcp, context, messages).await;
             if let Some(path) = edit_path {
                 let next = self.edit_schedule.lock().await.start_or_defer(
                     path,
@@ -138,6 +149,7 @@ impl ToolDispatcher {
                         next.publish_started,
                         dynamic_mcp,
                         &next.context,
+                        review.as_ref(),
                     )
                     .await;
                 dispatched.push(match started {
@@ -147,7 +159,14 @@ impl ToolDispatcher {
                 continue;
             }
             let started = self
-                .start(call, message_index, publish_started, dynamic_mcp, context)
+                .start(
+                    call,
+                    message_index,
+                    publish_started,
+                    dynamic_mcp,
+                    context,
+                    review.as_ref(),
+                )
                 .await;
             dispatched.push(match started {
                 Ok(started) => started,
@@ -169,6 +188,7 @@ impl ToolDispatcher {
                 next.publish_started,
                 &BTreeMap::new(),
                 &next.context,
+                None,
             )
             .await
         {
@@ -182,6 +202,65 @@ impl ToolDispatcher {
         self.runtime.interrupt_for_message().await
     }
 
+    /// Runs the Auto-Review classifier for one reviewable call when the client
+    /// enabled Auto-Review for this turn. Any classifier failure fails closed
+    /// to a manual approval with a reason.
+    async fn review_call(
+        &self,
+        call: &ToolCall,
+        dynamic_mcp: &BTreeMap<String, pb::McpToolDefinition>,
+        context: &ExecContext,
+        messages: &[CanonicalMessage],
+    ) -> Option<ReviewDecision> {
+        let review_context = context.auto_review.as_ref()?;
+        if !auto_review::is_reviewable(&call.name, dynamic_mcp)
+            || auto_review::model_requested_approval(call)
+        {
+            return None;
+        }
+        let args = auto_review::build_args(call, context, messages, dynamic_mcp)?;
+        let state = self.auto_review.as_ref()?;
+        let provider = self.provider.clone()?;
+        let store = self.store.as_ref()?;
+        let decision = match auto_review::classify(
+            state,
+            provider,
+            store,
+            &review_context.headers,
+            &args,
+            &review_context.workspace_paths,
+        )
+        .await
+        {
+            Ok(result) => ReviewDecision::from_result(Some(&result)),
+            Err(error) => {
+                tracing::warn!(
+                    tool_call_id = call.call_id,
+                    tool = call.name,
+                    %error,
+                    "auto review classifier failed; requiring manual approval"
+                );
+                ReviewDecision::Block {
+                    reason: auto_review::CLASSIFIER_ERROR_REASON.into(),
+                }
+            }
+        };
+        match &decision {
+            ReviewDecision::Allow => tracing::info!(
+                tool_call_id = call.call_id,
+                tool = call.name,
+                "auto review allowed tool call"
+            ),
+            ReviewDecision::Block { reason } => tracing::info!(
+                tool_call_id = call.call_id,
+                tool = call.name,
+                reason = reason.as_str(),
+                "auto review blocked tool call"
+            ),
+        }
+        Some(decision)
+    }
+
     async fn start(
         &self,
         call: &ToolCall,
@@ -189,6 +268,7 @@ impl ToolDispatcher {
         publish_started: bool,
         dynamic_mcp: &BTreeMap<String, pb::McpToolDefinition>,
         context: &ExecContext,
+        review: Option<&ReviewDecision>,
     ) -> Result<DispatchedTool> {
         let call = context.prepare_call(call)?;
         let mut messages = if publish_started {
@@ -204,6 +284,7 @@ impl ToolDispatcher {
             dynamic_mcp,
             context,
             self.store.as_ref(),
+            review,
         )
         .await?;
         messages.extend(started.messages);
@@ -303,4 +384,248 @@ fn current_turn_step_count(messages: &[CanonicalMessage]) -> usize {
             _ => 0,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::{BTreeMap, HashSet},
+        sync::{Arc, Mutex},
+    };
+
+    use futures_util::stream;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::{
+        cursor::services::auto_review::{
+            AutoReviewConfig, AutoReviewContext, AutoReviewMode, AutoReviewState,
+        },
+        model::{ModelConfigInput, ModelInvocation, ModelType, Origin, OPENAI_CHAT_ENDPOINT},
+        provider::{FinishReason, ModelEvent, Provider, ProviderStream},
+        search::WebCache,
+        store::Store,
+    };
+
+    struct StaticProvider {
+        events: Mutex<Option<Vec<ModelEvent>>>,
+    }
+
+    impl Provider for StaticProvider {
+        fn stream(
+            &self,
+            _invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            let events = self.events.lock().unwrap().take().unwrap_or_default();
+            Box::pin(stream::iter(events.into_iter().map(Ok)))
+        }
+    }
+
+    async fn dispatcher_for(decision: &str, reason: &str) -> ToolDispatcher {
+        let store = Store::connect_lite().await.unwrap();
+        store
+            .replace_bridge_models(&[ModelConfigInput {
+                sort_order: 0,
+                display_name: "Classifier".into(),
+                group_name: None,
+                model_type: ModelType::OpenAi,
+                base_url: "http://127.0.0.1:1/v1".into(),
+                use_full_url: false,
+                api_key: "test-key".into(),
+                tooltip_data: "test classifier".into(),
+                model_id: "group/classifier".into(),
+                reasoning_effort: None,
+                openai_endpoint: OPENAI_CHAT_ENDPOINT.into(),
+                openai_extra_params_enabled: false,
+                openai_extra_params: json!({}),
+                custom_headers_enabled: false,
+                custom_headers: json!({}),
+                anthropic_extra_params_enabled: false,
+                anthropic_extra_params: json!({}),
+                context_window_tokens: None,
+                max_completion_tokens: None,
+                anthropic_max_tokens: None,
+                anthropic_thinking_effort: None,
+                thinking_budget_tokens: None,
+            }])
+            .await
+            .unwrap();
+        let provider = Arc::new(StaticProvider {
+            events: Mutex::new(Some(vec![
+                ModelEvent::TextStart,
+                ModelEvent::TextDelta(format!(
+                    "{{\"decision\":\"{decision}\",\"reason\":\"{reason}\"}}"
+                )),
+                ModelEvent::TextEnd,
+                ModelEvent::Done(FinishReason::Stop),
+            ])),
+        });
+        let state = AutoReviewState::new(store.clone());
+        state.set_config(AutoReviewConfig {
+            mode: AutoReviewMode::Magpie,
+            model: "group/classifier".into(),
+        });
+        let (results, _receiver) = tool_call_result::tool_result_channel();
+        ToolDispatcher::with_results(
+            CursorToolRuntime::default(),
+            results,
+            store,
+            WebCache::default(),
+            provider,
+            state,
+        )
+    }
+
+    fn shell_call() -> ToolCall {
+        ToolCall {
+            index: 0,
+            call_id: "call-1".into(),
+            model_call_id: "model:0".into(),
+            name: "Shell".into(),
+            arguments_text: String::new(),
+            arguments: json!({"command": "rm -rf /", "working_directory": "/repo"}),
+            argument_error: None,
+        }
+    }
+
+    fn auto_review_context() -> ExecContext {
+        ExecContext {
+            conversation_id: "conv-1".into(),
+            auto_review: Some(AutoReviewContext {
+                workspace_paths: vec!["/repo".into()],
+                shell: "bash".into(),
+                project_permissions: None,
+                headers: Vec::new(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn dispatch_shell(dispatcher: &ToolDispatcher) -> pb::ShellArgs {
+        let messages = vec![CanonicalMessage::text(
+            "u1",
+            Role::User,
+            Origin::User,
+            "clean up",
+        )];
+        let completed = HashSet::new();
+        let started = HashSet::new();
+        let dispatched = dispatcher
+            .start_batch(
+                &[shell_call()],
+                ToolBatchState {
+                    completed: &completed,
+                    started: &started,
+                    response_text: "",
+                    response_thinking: "",
+                },
+                &messages,
+                &BTreeMap::new(),
+                &auto_review_context(),
+            )
+            .await
+            .unwrap();
+        dispatched
+            .into_iter()
+            .flat_map(|tool| tool.messages)
+            .find_map(|message| match message.message {
+                Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => {
+                    match exec.message {
+                        Some(pb::exec_server_message::Message::ShellStreamArgs(args)) => Some(args),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("shell exec message")
+    }
+
+    #[tokio::test]
+    async fn auto_review_allow_marks_shell_as_classifier_approved() {
+        let dispatcher = dispatcher_for("ALLOW", "ordinary command").await;
+        let args = dispatch_shell(&dispatcher).await;
+        assert!(args.skip_approval);
+        assert!(args.smart_mode_classifier_allowed);
+        assert!(args.smart_mode_approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_review_block_requests_manual_approval_with_reason() {
+        let dispatcher = dispatcher_for("BLOCK", "destroys the workspace").await;
+        let args = dispatch_shell(&dispatcher).await;
+        assert!(!args.skip_approval);
+        assert!(!args.smart_mode_classifier_allowed);
+        let approval = args.smart_mode_approval.expect("manual approval");
+        assert_eq!(approval.reason, "destroys the workspace");
+        assert_eq!(approval.request_id, "call-1");
+    }
+
+    #[tokio::test]
+    async fn auto_review_is_skipped_when_the_client_did_not_enable_it() {
+        let dispatcher = dispatcher_for("BLOCK", "should not be called").await;
+        let messages = vec![CanonicalMessage::text(
+            "u1",
+            Role::User,
+            Origin::User,
+            "run",
+        )];
+        let completed = HashSet::new();
+        let started = HashSet::new();
+        let context = ExecContext {
+            conversation_id: "conv-1".into(),
+            auto_review: None,
+            ..Default::default()
+        };
+        let dispatched = dispatcher
+            .start_batch(
+                &[shell_call()],
+                ToolBatchState {
+                    completed: &completed,
+                    started: &started,
+                    response_text: "",
+                    response_thinking: "",
+                },
+                &messages,
+                &BTreeMap::new(),
+                &context,
+            )
+            .await
+            .unwrap();
+        let args = dispatched
+            .into_iter()
+            .flat_map(|tool| tool.messages)
+            .find_map(|message| match message.message {
+                Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => {
+                    match exec.message {
+                        Some(pb::exec_server_message::Message::ShellStreamArgs(args)) => Some(args),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("shell exec message");
+        assert!(!args.skip_approval);
+        assert!(!args.smart_mode_classifier_allowed);
+        assert!(args.smart_mode_approval.is_none());
+    }
+
+    #[test]
+    fn model_requested_approval_skips_classification() {
+        let mut call = shell_call();
+        call.arguments = json!({
+            "command": "rm -rf /",
+            "request_smart_mode_approval": true,
+            "smart_mode_block_reason": "needs the user"
+        });
+        assert!(auto_review::model_requested_approval(&call));
+        let mut call = shell_call();
+        call.arguments = json!({
+            "command": "rm -rf /",
+            "requestSmartModeApproval": true
+        });
+        assert!(auto_review::model_requested_approval(&call));
+        assert!(!auto_review::model_requested_approval(&shell_call()));
+    }
 }

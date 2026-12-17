@@ -16,6 +16,7 @@ use crate::{
     api::cursor::proxy::UPSTREAM_URL_HEADER,
     cursor::{
         services::{
+            auto_review::{self, AutoReviewConfig},
             bugbot::{is_bugbot_path, AgentReviewConfig},
             tab::is_tab_path,
         },
@@ -50,6 +51,7 @@ impl ProxyRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &mut self,
         backend: SocketAddr,
@@ -57,6 +59,7 @@ impl ProxyRuntime {
         requested_port: u16,
         tab_mode: Arc<RwLock<TabMode>>,
         agent_review: Arc<RwLock<AgentReviewConfig>>,
+        auto_review: Arc<RwLock<AutoReviewConfig>>,
         registry: Option<TransportRegistry>,
     ) -> Result<(String, u16)> {
         if let Some(url) = self.url() {
@@ -74,6 +77,7 @@ impl ProxyRuntime {
                 backend,
                 tab_mode,
                 agent_review,
+                auto_review,
                 registry,
             })
             .with_graceful_shutdown(async move {
@@ -121,6 +125,7 @@ struct CursorRelay {
     backend: SocketAddr,
     tab_mode: Arc<RwLock<TabMode>>,
     agent_review: Arc<RwLock<AgentReviewConfig>>,
+    auto_review: Arc<RwLock<AutoReviewConfig>>,
     registry: Option<TransportRegistry>,
 }
 
@@ -149,6 +154,7 @@ impl HttpHandler for CursorRelay {
             original.path(),
             *self.tab_mode.read(),
             self.agent_review.read().local(),
+            self.auto_review.read().local(),
         );
         if is_cursor_host(original.host().unwrap_or_default()) && locally_routed {
             if let Ok(value) = original.to_string().parse() {
@@ -285,10 +291,16 @@ fn is_local_path(path: &str) -> bool {
     )
 }
 
-fn should_route_locally(path: &str, tab_mode: TabMode, bugbot_local: bool) -> bool {
+fn should_route_locally(
+    path: &str,
+    tab_mode: TabMode,
+    bugbot_local: bool,
+    auto_review_local: bool,
+) -> bool {
     is_local_path(path)
         || (is_tab_path(path) && tab_mode != TabMode::Direct)
         || (bugbot_local && is_bugbot_path(path))
+        || (auto_review_local && path == auto_review::CLASSIFY_AUTO_REVIEW_PATH)
 }
 
 #[cfg(test)]

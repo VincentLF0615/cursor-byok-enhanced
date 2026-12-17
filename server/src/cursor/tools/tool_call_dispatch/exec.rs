@@ -1,7 +1,11 @@
 //! Dispatches command execution Tool calls.
 //! Direct Exec and dynamic MCP dispatch.
 
-use crate::{cursor::protocol::proto::agent::v1 as pb, model::ToolCall, Error, Result};
+use crate::{
+    cursor::{protocol::proto::agent::v1 as pb, services::auto_review::ReviewDecision},
+    model::ToolCall,
+    Error, Result,
+};
 
 use super::{normalized, ToolStart};
 use crate::cursor::tools::{
@@ -14,6 +18,7 @@ pub(super) async fn start(
     runtime: &CursorToolRuntime,
     call: &ToolCall,
     context: &ExecContext,
+    review: Option<&ReviewDecision>,
 ) -> Result<ToolStart> {
     let message = match normalized(&call.name).as_str() {
         "getmcptools" => {
@@ -36,11 +41,11 @@ pub(super) async fn start(
                 });
             };
             let id = runtime.reserve_exec(call, context).await?;
-            codec::mcp_meta_request(id, call, server, route)?
+            codec::mcp_meta_request(id, call, server, route, review)?
         }
         _ => {
             let id = runtime.reserve_exec(call, context).await?;
-            codec::request(id, call, context)?
+            codec::request(id, call, context, review)?
         }
     };
     Ok(ToolStart {
@@ -62,12 +67,13 @@ pub(super) async fn start_dynamic(
     call: &ToolCall,
     definition: &pb::McpToolDefinition,
     context: &ExecContext,
+    review: Option<&ReviewDecision>,
 ) -> Result<ToolStart> {
     let id = runtime
         .reserve_dynamic_mcp(call, context, definition)
         .await?;
     Ok(ToolStart {
-        messages: vec![codec::mcp_request(id, call, definition)?],
+        messages: vec![codec::mcp_request(id, call, definition, review)?],
         completion: None,
     })
 }

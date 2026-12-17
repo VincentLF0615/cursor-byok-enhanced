@@ -39,6 +39,7 @@ pub(crate) struct ConversationDependencies {
     pub web_cache: WebCache,
     /// 本地 rules 服务的 md 存储目录;编译请求上下文时合并其中的规则。
     pub local_rules_dir: Option<std::path::PathBuf>,
+    pub auto_review: crate::cursor::services::auto_review::AutoReviewState,
 }
 
 /// How many recent request model snapshots are kept for subagent runs that
@@ -121,6 +122,7 @@ impl ConversationRegistry {
         compiler: PromptCompiler,
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
+        auto_review: crate::cursor::services::auto_review::AutoReviewState,
     ) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
@@ -137,6 +139,7 @@ impl ConversationRegistry {
                     compiler,
                     web_cache,
                     local_rules_dir,
+                    auto_review,
                 },
             }),
         }

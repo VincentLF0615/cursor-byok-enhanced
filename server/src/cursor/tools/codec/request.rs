@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 use crate::{
     cursor::{
         protocol::proto::agent::v1 as pb,
+        services::auto_review::ReviewDecision,
         tools::{
             edit::{self, EditWrite},
             runtime::{ExecContext, McpRoute},
@@ -13,7 +14,12 @@ use crate::{
     Error, Result,
 };
 
-pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::AgentServerMessage> {
+pub fn request(
+    id: u32,
+    call: &ToolCall,
+    context: &ExecContext,
+    review: Option<&ReviewDecision>,
+) -> Result<pb::AgentServerMessage> {
     use pb::exec_server_message::Message;
     let string = |name: &str| {
         call.arguments
@@ -50,7 +56,7 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
         "shell" | "bash" => {
             let command = string("command")?;
             let (simple_commands, parsing_result) = shell_command_metadata(&command);
-            Message::ShellStreamArgs(pb::ShellArgs {
+            let mut shell = pb::ShellArgs {
                 command,
                 working_directory: optional_string("working_directory").unwrap_or_default(),
                 timeout: shell_timeout(call)?,
@@ -72,7 +78,9 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
                 conversation_id: Some(context.conversation_id.clone()),
                 admin_command_denylist: context.admin_command_denylist.clone(),
                 ..Default::default()
-            })
+            };
+            apply_shell_review(&mut shell, review);
+            Message::ShellStreamArgs(shell)
         }
         "read" => Message::ReadArgs(pb::ReadArgs {
             path: string_aliased(&["path", "file_path", "filePath"])?,
@@ -169,11 +177,11 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
             uri: string("uri")?,
             download_path: optional_string("downloadPath"),
             tool_call_id: call.call_id.clone(),
-            smart_mode_approval: smart_mode_approval(
+            smart_mode_approval: review_approval(
                 call,
-                "requestSmartModeApproval",
-                "smartModeBlockReason",
-            )?,
+                review,
+                smart_mode_approval(call, "requestSmartModeApproval", "smartModeBlockReason")?,
+            ),
         }),
         other => {
             return Err(Error::Protocol(format!(
@@ -252,12 +260,14 @@ pub fn mcp_request(
     id: u32,
     call: &ToolCall,
     definition: &pb::McpToolDefinition,
+    review: Option<&ReviewDecision>,
 ) -> Result<pb::AgentServerMessage> {
     let args = call
         .arguments
         .as_object()
         .map(json_object_to_prost)
         .unwrap_or_default();
+    let (smart_mode_approval, skip_approval) = mcp_review_fields(call, review, None);
     Ok(pb::AgentServerMessage {
         ttft_breakdown: None,
         message: Some(pb::agent_server_message::Message::ExecServerMessage(
@@ -272,9 +282,9 @@ pub fn mcp_request(
                     tool_call_id: call.call_id.clone(),
                     provider_identifier: definition.provider_identifier.clone(),
                     tool_name: definition.tool_name.clone(),
-                    smart_mode_approval: None,
+                    smart_mode_approval,
                     smart_mode_approval_only: false,
-                    skip_approval: false,
+                    skip_approval,
                     server_identifier: String::new(),
                 })),
             },
@@ -287,6 +297,7 @@ pub(crate) fn mcp_meta_request(
     call: &ToolCall,
     server_identifier: &str,
     route: &McpRoute,
+    review: Option<&ReviewDecision>,
 ) -> Result<pb::AgentServerMessage> {
     if route.name.is_empty() || route.provider_identifier.is_empty() || route.tool_name.is_empty() {
         return Err(Error::Protocol(format!(
@@ -310,6 +321,9 @@ pub(crate) fn mcp_meta_request(
         .and_then(Value::as_object)
         .map(json_object_to_prost)
         .unwrap_or_default();
+    let model_approval =
+        smart_mode_approval(call, "requestSmartModeApproval", "smartModeBlockReason")?;
+    let (smart_mode_approval, skip_approval) = mcp_review_fields(call, review, model_approval);
     Ok(server_message(
         id,
         call,
@@ -319,13 +333,9 @@ pub(crate) fn mcp_meta_request(
             tool_call_id: call.call_id.clone(),
             provider_identifier: route.provider_identifier.clone(),
             tool_name: route.tool_name.clone(),
-            smart_mode_approval: smart_mode_approval(
-                call,
-                "requestSmartModeApproval",
-                "smartModeBlockReason",
-            )?,
+            smart_mode_approval,
             smart_mode_approval_only: false,
-            skip_approval: false,
+            skip_approval,
             server_identifier: server_identifier.into(),
         }),
         Some(true),
@@ -451,6 +461,60 @@ fn smart_mode_approval(
     }))
 }
 
+fn apply_shell_review(args: &mut pb::ShellArgs, review: Option<&ReviewDecision>) {
+    let Some(review) = review else {
+        return;
+    };
+    match review {
+        ReviewDecision::Allow => {
+            args.skip_approval = true;
+            args.smart_mode_classifier_allowed = true;
+            args.smart_mode_approval = None;
+        }
+        ReviewDecision::Block { reason } => {
+            args.skip_approval = false;
+            args.smart_mode_classifier_allowed = false;
+            args.smart_mode_approval = Some(pb::SmartModeApproval {
+                request_id: args.tool_call_id.clone(),
+                reason: reason.clone(),
+            });
+        }
+    }
+}
+
+fn mcp_review_fields(
+    call: &ToolCall,
+    review: Option<&ReviewDecision>,
+    model_approval: Option<pb::SmartModeApproval>,
+) -> (Option<pb::SmartModeApproval>, bool) {
+    match review {
+        Some(ReviewDecision::Allow) => (None, true),
+        Some(ReviewDecision::Block { reason }) => (
+            Some(pb::SmartModeApproval {
+                request_id: call.call_id.clone(),
+                reason: reason.clone(),
+            }),
+            false,
+        ),
+        None => (model_approval, false),
+    }
+}
+
+fn review_approval(
+    call: &ToolCall,
+    review: Option<&ReviewDecision>,
+    model_approval: Option<pb::SmartModeApproval>,
+) -> Option<pb::SmartModeApproval> {
+    match review {
+        Some(ReviewDecision::Allow) => None,
+        Some(ReviewDecision::Block { reason }) => Some(pb::SmartModeApproval {
+            request_id: call.call_id.clone(),
+            reason: reason.clone(),
+        }),
+        None => model_approval,
+    }
+}
+
 fn shell_notification(call: &ToolCall) -> Result<Option<pb::ShellOutputNotificationConfig>> {
     let Some(value) = call.arguments.get("notify_on_output") else {
         return Ok(None);
@@ -541,7 +605,7 @@ fn prost_value(value: &Value) -> prost_types::Value {
 mod tests {
     use serde_json::json;
 
-    use super::request;
+    use super::{mcp_request, request};
     use crate::cursor::protocol::proto::agent::v1 as pb;
     use crate::cursor::tools::runtime::ExecContext;
     use crate::model::ToolCall;
@@ -560,7 +624,7 @@ mod tests {
             arguments: json!({ "command": "ls -la" }),
             argument_error: None,
         };
-        let message = request(1, &call, &ExecContext::default()).unwrap();
+        let message = request(1, &call, &ExecContext::default(), None).unwrap();
         let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = message.message
         else {
             panic!("expected an ExecServerMessage");
@@ -569,5 +633,108 @@ mod tests {
             panic!("expected ShellStreamArgs");
         };
         assert_eq!(args.command, "ls -la");
+    }
+
+    #[test]
+    fn shell_review_decision_sets_cursor_auto_review_fields() {
+        use crate::cursor::services::auto_review::ReviewDecision;
+
+        let call = ToolCall {
+            index: 0,
+            call_id: "call-1".into(),
+            model_call_id: "model-1".into(),
+            name: "Shell".into(),
+            arguments_text: String::new(),
+            arguments: json!({ "command": "rm -rf /" }),
+            argument_error: None,
+        };
+        let allow = request(
+            1,
+            &call,
+            &ExecContext::default(),
+            Some(&ReviewDecision::Allow),
+        )
+        .unwrap();
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = allow.message else {
+            panic!("expected an ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::ShellStreamArgs(args)) = exec.message else {
+            panic!("expected ShellStreamArgs");
+        };
+        assert!(args.skip_approval);
+        assert!(args.smart_mode_classifier_allowed);
+        assert!(args.smart_mode_approval.is_none());
+
+        let block = request(
+            1,
+            &call,
+            &ExecContext::default(),
+            Some(&ReviewDecision::Block {
+                reason: "destructive".into(),
+            }),
+        )
+        .unwrap();
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = block.message else {
+            panic!("expected an ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::ShellStreamArgs(args)) = exec.message else {
+            panic!("expected ShellStreamArgs");
+        };
+        assert!(!args.skip_approval);
+        assert!(!args.smart_mode_classifier_allowed);
+        let approval = args.smart_mode_approval.expect("manual approval");
+        assert_eq!(approval.reason, "destructive");
+        assert_eq!(approval.request_id, "call-1");
+    }
+
+    #[test]
+    fn mcp_review_decision_sets_skip_approval_and_block_reason() {
+        use crate::cursor::services::auto_review::ReviewDecision;
+
+        let call = ToolCall {
+            index: 0,
+            call_id: "call-2".into(),
+            model_call_id: "model-1".into(),
+            name: "repo_lookup".into(),
+            arguments_text: String::new(),
+            arguments: json!({ "query": "x" }),
+            argument_error: None,
+        };
+        let definition = pb::McpToolDefinition {
+            name: "repo_lookup".into(),
+            provider_identifier: "repo".into(),
+            tool_name: "lookup".into(),
+            ..Default::default()
+        };
+        let allow = mcp_request(1, &call, &definition, Some(&ReviewDecision::Allow)).unwrap();
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = allow.message else {
+            panic!("expected an ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::McpArgs(args)) = exec.message else {
+            panic!("expected McpArgs");
+        };
+        assert!(args.skip_approval);
+        assert!(args.smart_mode_approval.is_none());
+
+        let block = mcp_request(
+            1,
+            &call,
+            &definition,
+            Some(&ReviewDecision::Block {
+                reason: "writes production data".into(),
+            }),
+        )
+        .unwrap();
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = block.message else {
+            panic!("expected an ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::McpArgs(args)) = exec.message else {
+            panic!("expected McpArgs");
+        };
+        assert!(!args.skip_approval);
+        assert_eq!(
+            args.smart_mode_approval.expect("manual approval").reason,
+            "writes production data"
+        );
     }
 }

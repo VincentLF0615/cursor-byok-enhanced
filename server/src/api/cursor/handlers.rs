@@ -11,7 +11,7 @@ use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
     api::cursor::{
-        bidi,
+        auto_review as auto_review_api, bidi,
         bugbot::{self, BugbotRegistry},
         proxy::{self, CursorProxy},
         run_poll, run_sse,
@@ -23,8 +23,9 @@ use crate::{
             proto::{agent::v1 as agent, aiserver::v1 as ai},
         },
         services::{
-            account, analytics, bugbot::AgentReviewConfig, commit_message, compatibility,
-            entitlement::FreeEntitlementCache, knowledge, model_catalog, server_config, tab,
+            account, analytics, auto_review::AutoReviewConfig, bugbot::AgentReviewConfig,
+            commit_message, compatibility, entitlement::FreeEntitlementCache, knowledge,
+            model_catalog, server_config, tab,
         },
         transport::{TransportParent, TransportRegistry},
     },
@@ -35,17 +36,26 @@ pub fn router(
     registry: TransportRegistry,
     clients: crate::network::NetworkClients,
 ) -> Result<Router> {
-    router_with_agent_review(registry, clients, AgentReviewConfig::default(), None)
+    router_with_agent_review(
+        registry,
+        clients,
+        AgentReviewConfig::default(),
+        AutoReviewConfig::default(),
+        None,
+    )
 }
 
-/// Builds the Cursor router with the Agent Review mode selected in the bridge
-/// console. Official mode keeps the review traffic on the Cursor upstream.
+/// Builds the Cursor router with the Agent Review and Auto-Review classifier
+/// modes selected in the bridge console. Official mode keeps both traffic kinds
+/// on the Cursor upstream.
 pub fn router_with_agent_review(
     registry: TransportRegistry,
     clients: crate::network::NetworkClients,
     agent_review: AgentReviewConfig,
+    auto_review: AutoReviewConfig,
     upstream: Option<String>,
 ) -> Result<Router> {
+    registry.set_auto_review(auto_review);
     let proxy = match upstream {
         Some(upstream) => CursorProxy::with_upstream(clients, upstream),
         None => CursorProxy::cursor(clients),
@@ -64,7 +74,13 @@ pub fn router_with_upstream(
     clients: crate::network::NetworkClients,
     upstream: Option<String>,
 ) -> Result<Router> {
-    router_with_agent_review(registry, clients, AgentReviewConfig::default(), upstream)
+    router_with_agent_review(
+        registry,
+        clients,
+        AgentReviewConfig::default(),
+        AutoReviewConfig::default(),
+        upstream,
+    )
 }
 
 fn router_with_proxy(
@@ -80,6 +96,10 @@ fn router_with_proxy(
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
         .route("/agent.v1.AgentService/RunPoll", post(run_poll_handler))
         .route("/aiserver.v1.BidiService/BidiAppend", post(bidi_handler))
+        .route(
+            crate::cursor::services::auto_review::CLASSIFY_AUTO_REVIEW_PATH,
+            post(auto_review_api::classify_agent_auto_review),
+        )
         .route(
             "/aiserver.v1.AiService/StreamBugBotAgentic",
             post(bugbot::bidi_handler),
@@ -691,7 +711,7 @@ pub(crate) async fn route_local_append(
             return Ok(LocalAppendOutcome::Duplicate);
         }
     }
-    match bidi::append(registry, decoded, parent).await {
+    match bidi::append(registry, headers, decoded, parent).await {
         Ok(_) => {
             trace.request(
                 "bidi_request",

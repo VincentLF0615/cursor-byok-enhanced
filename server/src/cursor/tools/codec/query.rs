@@ -1,9 +1,17 @@
 //! Encodes Tool calls as Cursor InteractionQuery messages.
 use serde_json::Value;
 
-use crate::{cursor::protocol::proto::agent::v1 as pb, model::ToolCall, Error, Result};
+use crate::{
+    cursor::{protocol::proto::agent::v1 as pb, services::auto_review::ReviewDecision},
+    model::ToolCall,
+    Error, Result,
+};
 
-pub fn tool_query(id: u32, call: &ToolCall) -> Result<pb::AgentServerMessage> {
+pub fn tool_query(
+    id: u32,
+    call: &ToolCall,
+    review: Option<&ReviewDecision>,
+) -> Result<pb::AgentServerMessage> {
     use pb::interaction_query::Query;
     let string = |name: &str| {
         call.arguments
@@ -96,18 +104,30 @@ pub fn tool_query(id: u32, call: &ToolCall) -> Result<pb::AgentServerMessage> {
                 tool_call_id: call.call_id.clone(),
             }),
         }),
-        "webfetch" => Query::WebFetchRequestQuery(pb::WebFetchRequestQuery {
-            args: Some(pb::WebFetchArgs {
-                url: string("url")?,
-                tool_call_id: call.call_id.clone(),
-            }),
-            skip_approval: false,
-            smart_mode_approval: smart_mode_approval(
-                call,
-                "requestSmartModeApproval",
-                "smartModeBlockReason",
-            )?,
-        }),
+        "webfetch" => {
+            let (skip_approval, smart_mode_approval) = match review {
+                Some(ReviewDecision::Allow) => (true, None),
+                Some(ReviewDecision::Block { reason }) => (
+                    false,
+                    Some(pb::SmartModeApproval {
+                        request_id: call.call_id.clone(),
+                        reason: reason.clone(),
+                    }),
+                ),
+                None => (
+                    false,
+                    smart_mode_approval(call, "requestSmartModeApproval", "smartModeBlockReason")?,
+                ),
+            };
+            Query::WebFetchRequestQuery(pb::WebFetchRequestQuery {
+                args: Some(pb::WebFetchArgs {
+                    url: string("url")?,
+                    tool_call_id: call.call_id.clone(),
+                }),
+                skip_approval,
+                smart_mode_approval,
+            })
+        }
         "switchmode" => Query::SwitchModeRequestQuery(pb::SwitchModeRequestQuery {
             args: Some(pb::SwitchModeArgs {
                 target_mode_id: string("target_mode_id")?,
@@ -248,7 +268,7 @@ mod tests {
             arguments: json!({ "query": "lmarena leaderboard" }),
             argument_error: None,
         };
-        let message = tool_query(1, &call).unwrap();
+        let message = tool_query(1, &call, None).unwrap();
         let Some(pb::agent_server_message::Message::InteractionQuery(query)) = message.message
         else {
             panic!("expected an InteractionQuery");
@@ -257,5 +277,49 @@ mod tests {
             panic!("expected a WebSearchRequestQuery");
         };
         assert_eq!(request.args.unwrap().search_term, "lmarena leaderboard");
+    }
+
+    #[test]
+    fn web_fetch_review_decision_sets_query_approval_fields() {
+        use crate::cursor::services::auto_review::ReviewDecision;
+
+        let call = ToolCall {
+            index: 0,
+            call_id: "call-3".into(),
+            model_call_id: "model-1".into(),
+            name: "WebFetch".into(),
+            arguments_text: String::new(),
+            arguments: json!({ "url": "https://example.com/docs" }),
+            argument_error: None,
+        };
+        let allow = tool_query(1, &call, Some(&ReviewDecision::Allow)).unwrap();
+        let Some(pb::agent_server_message::Message::InteractionQuery(query)) = allow.message else {
+            panic!("expected an InteractionQuery");
+        };
+        let Some(pb::interaction_query::Query::WebFetchRequestQuery(request)) = query.query else {
+            panic!("expected a WebFetchRequestQuery");
+        };
+        assert!(request.skip_approval);
+        assert!(request.smart_mode_approval.is_none());
+
+        let block = tool_query(
+            1,
+            &call,
+            Some(&ReviewDecision::Block {
+                reason: "unknown host".into(),
+            }),
+        )
+        .unwrap();
+        let Some(pb::agent_server_message::Message::InteractionQuery(query)) = block.message else {
+            panic!("expected an InteractionQuery");
+        };
+        let Some(pb::interaction_query::Query::WebFetchRequestQuery(request)) = query.query else {
+            panic!("expected a WebFetchRequestQuery");
+        };
+        assert!(!request.skip_approval);
+        assert_eq!(
+            request.smart_mode_approval.expect("manual approval").reason,
+            "unknown host"
+        );
     }
 }

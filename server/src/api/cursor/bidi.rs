@@ -215,6 +215,7 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
 
 pub async fn append(
     registry: &TransportRegistry,
+    headers: &axum::http::HeaderMap,
     request: DecodedAppend,
     parent: Option<TransportParent>,
 ) -> Result<ai::BidiAppendResponse> {
@@ -222,6 +223,9 @@ pub async fn append(
     let handle = registry
         .get_or_create_for_append(&request.request_id, replace_closing)
         .await?;
+    handle.set_request_headers(
+        crate::cursor::services::auto_review::capture_request_headers(headers),
+    );
     let _admission = handle.admit()?;
     if let Some(conversation_id) = request.conversation_id() {
         handle.set_conversation_id(conversation_id)?;

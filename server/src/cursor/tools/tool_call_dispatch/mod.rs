@@ -31,6 +31,7 @@ pub(super) enum InteractionContinuation {
     Pending,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     runtime: &CursorToolRuntime,
     results: &ToolResultSender,
@@ -39,13 +40,14 @@ pub(super) async fn start(
     dynamic_mcp: &BTreeMap<String, pb::McpToolDefinition>,
     context: &ExecContext,
     store: Option<&Store>,
+    review: Option<&crate::cursor::services::auto_review::ReviewDecision>,
 ) -> Result<ToolStart> {
     if let Some(definition) = dynamic_mcp.get(&call.name) {
-        return exec::start_dynamic(runtime, call, definition, context).await;
+        return exec::start_dynamic(runtime, call, definition, context, review).await;
     }
 
     if is_mcp_auth(call) {
-        return interaction::start(runtime, call).await;
+        return interaction::start(runtime, call, review).await;
     }
 
     if context.task_disabled(call) {
@@ -58,11 +60,11 @@ pub(super) async fn start(
     match normalized(&call.name).as_str() {
         "shell" | "bash" | "read" | "delete" | "grep" | "glob" | "readlints" | "task"
         | "callmcptool" | "fetchmcpresource" | "getmcptools" => {
-            exec::start(runtime, call, context).await
+            exec::start(runtime, call, context, review).await
         }
         "write" | "strreplace" | "editnotebook" => edit::start(runtime, call, context).await,
         "askquestion" | "websearch" | "webfetch" | "switchmode" | "createplan"
-        | "generateimage" => interaction::start(runtime, call).await,
+        | "generateimage" => interaction::start(runtime, call, review).await,
         "todowrite" | "updatecurrentstep" => local::start(call, message_index),
         "semblesearch" | "semblefindrelated" => search::start(results, call, store.cloned()),
         _ => Ok(unavailable_tool(call)),

@@ -3,6 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
+use parking_lot::RwLock;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +31,7 @@ pub struct TransportHandle {
     output: Arc<OutputHub>,
     conversation_id: Arc<OnceLock<String>>,
     parent: Arc<OnceLock<TransportParent>>,
+    request_headers: Arc<RwLock<Vec<(String, String)>>>,
     trace: CursorTraceRecorder,
     lifecycle: TransportLifecycle,
     disconnect: CancellationToken,
@@ -48,6 +50,7 @@ impl TransportHandle {
             output,
             conversation_id: Arc::new(OnceLock::new()),
             parent: Arc::new(OnceLock::new()),
+            request_headers: Arc::new(RwLock::new(Vec::new())),
             trace,
             lifecycle: TransportLifecycle::new(),
             disconnect: CancellationToken::new(),
@@ -96,6 +99,19 @@ impl TransportHandle {
 
     pub fn parent(&self) -> Option<&TransportParent> {
         self.parent.get()
+    }
+
+    /// Latest Cursor auth/client headers seen on this transport's requests.
+    /// The official Auto-Review classifier reuses them for the user's account.
+    pub fn set_request_headers(&self, headers: Vec<(String, String)>) {
+        if headers.is_empty() {
+            return;
+        }
+        *self.request_headers.write() = headers;
+    }
+
+    pub fn request_headers(&self) -> Vec<(String, String)> {
+        self.request_headers.read().clone()
     }
 
     pub async fn command(&self, command: TransportCommand) -> Result<()> {

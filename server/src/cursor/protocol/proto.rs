@@ -392,5 +392,31 @@ pub mod aiserver {
             #[prost(string, optional, tag = "1")]
             pub model_name: Option<String>,
         }
+
+        /// POST /aiserver.v1.AiService/ClassifyAgentAutoReview (Connect unary).
+        /// The Cursor official classifier and the bridge's local handler share
+        /// this wire shape; only the fields the bridge reads or sends are kept.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct ClassifyAgentAutoReviewRequest {
+            #[prost(message, optional, tag = "1")]
+            pub args: Option<crate::cursor::protocol::proto::agent::v1::SmartModeClassifierArgs>,
+            #[prost(uint32, optional, tag = "2")]
+            pub attempt_index: Option<u32>,
+            #[prost(string, optional, tag = "3")]
+            pub mode: Option<String>,
+            #[prost(string, repeated, tag = "4")]
+            pub workspace_paths: Vec<String>,
+            #[prost(bool, optional, tag = "5")]
+            pub caller_records_classifier_call: Option<bool>,
+        }
+
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct ClassifyAgentAutoReviewResponse {
+            #[prost(message, optional, tag = "1")]
+            pub result:
+                Option<crate::cursor::protocol::proto::agent::v1::SmartModeClassifierResult>,
+            #[prost(uint32, optional, tag = "2")]
+            pub server_duration_ms: Option<u32>,
+        }
     }
 }

@@ -703,6 +703,8 @@ async fn start_generation(
         results.clone(),
         dependencies.store.clone(),
         dependencies.web_cache.clone(),
+        dependencies.provider.clone(),
+        dependencies.auto_review.clone(),
     );
     let generation = RunGeneration {
         id: *next_generation,
@@ -843,6 +845,7 @@ fn spawn_run_request(
             Some(request_id) => registry.request_model_snapshot(request_id).await,
             None => None,
         };
+        let request_headers = handle.request_headers();
         let prepared = tokio::select! {
             biased;
             _ = generation.superseded.cancelled() => return,
@@ -861,6 +864,7 @@ fn spawn_run_request(
                     parent_overrides: parent_snapshot
                         .as_ref()
                         .map(|snapshot| snapshot.subagent_overrides.as_slice()),
+                    request_headers: &request_headers,
                 },
             ) => prepared,
         };

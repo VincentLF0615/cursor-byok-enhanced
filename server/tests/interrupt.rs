@@ -290,6 +290,7 @@ async fn client_heartbeat_returns_a_server_protocol_heartbeat() {
 
     cursor_server::api::cursor::bidi::append(
         &registry,
+        &Default::default(),
         cursor_server::api::cursor::bidi::DecodedAppend {
             request_id: "heartbeat-run".into(),
             // A transport heartbeat must not wait for missing application messages.
@@ -461,6 +462,7 @@ async fn queued_user_message_after_turn_ended_starts_the_next_turn() {
 
     cursor_server::api::cursor::bidi::append(
         &registry,
+        &Default::default(),
         cursor_server::api::cursor::bidi::DecodedAppend {
             request_id: "queued-after-turn".into(),
             seqno: append_seqno,
@@ -1634,6 +1636,7 @@ fn client_run_for_model_with_state(
                                 mode: pb::AgentMode::Agent as i32,
                                 ..Default::default()
                             }),
+                            request_context: Some(pb::RequestContext::default()),
                             ..Default::default()
                         },
                     )),
@@ -1936,6 +1939,7 @@ fn runtime_user_message() -> pb::AgentClientMessage {
                             mode: pb::AgentMode::Agent as i32,
                             ..Default::default()
                         }),
+                        request_context: Some(pb::RequestContext::default()),
                         ..Default::default()
                     },
                 )),

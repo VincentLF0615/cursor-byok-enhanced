@@ -1,5 +1,6 @@
 //! Wires the Cursor-facing API routes.
 
+pub mod auto_review;
 pub mod bidi;
 pub mod bugbot;
 pub(crate) mod handlers;

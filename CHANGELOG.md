@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.38 — 2026-12-17
+
+- **新增（Auto-Review 分类器接管，issue #34）**：Grok Build（Cursor）Run Mode「Auto-Review」此前不可用；桥接目录的 BYOK 模型未声明分类器支持，且引擎不处理 `aiserver.v1.AiService/ClassifyAgentAutoReview`。
+  - 模型目录（`cursor/services/model_catalog.rs`）为本地与插件模型写入 `AvailableModel.supports_smart_mode_classifier = true`（tag 45）。
+  - 新增 `cursor/services/auto_review.rs`：对 Shell / MCP / fetch_mcp_resource / WebFetch 构造 `SmartModeClassifierArgs`（目标、工作区路径、project/user/admin auto-run instructions、最近 2 条 user/assistant 对话，8K 字符上限）。官方模式使用当前 Run 捕获的 Cursor 凭证与请求头调用 `https://api2.cursor.sh/aiserver.v1.AiService/ClassifyAgentAutoReview`（10 秒超时）；Magpie 模式用控制台指定的模型本地分类（15 秒超时）。任何错误、空结果或非 ALLOW 结果按 fail-closed 转手动审批。
+  - Tool codec（Shell / MCP / fetch_mcp_resource / WebFetch）：ALLOW 写 `skip_approval=true` + `smart_mode_classifier_allowed=true`；BLOCK 写 `smart_mode_approval{request_id, reason}`。
+  - Magpie 模式下本地响应 `POST /aiserver.v1.AiService/ClassifyAgentAutoReview`（覆盖 managed-local / 私有推理客户端直连），官方模式透传上游。
+  - 请求上下文补齐：`UserMessageAction` / `ExecutePlanAction` 无内联 `RequestContext` 且无 `request_context_parts` 时，经 exec 协议 `RequestContextArgs` 向客户端请求上下文（10 秒超时回退默认上下文），使 headless CLI 等客户端也能启用 Auto-Review；`ResumeAction` 保持原行为。blob 模式刷新上下文时补齐 `env` 与 auto-run 权限字段。
+  - `classify_magpie` 的分类调用 ID 改用 UUID，避免同一 `tool_call_id` 重复分类触发 `llm_calls.call_id` 唯一约束。
+- **验证**：`cargo test -p cursor-server`（新增 `server/tests/auto_review.rs` 4 项与工具编码/派发单测；本机 CRLF 检出下 1 个既有模板断言 `prefix_stability::every_captured_mode_owns_and_renders_its_runtime_template` 因 LF 断言失败，已单独跳过验证其余全部通过）、`cargo clippy -p cursor-server --all-targets -- -D warnings` 通过；真实 `cursor-agent -p --auto-review` 与 Grok Build 3.35.4 界面实测官方/Magpie 的允许与拦截流程。
+- 版本号升至 0.2.38。
+
 ## 0.2.37 — 2026-12-16
 
 - **修复（Grok Build 3.34.23 / 3.35.4 在 HTTP/1.1 下一直「正在重新连接…」，issue #32 / #33）**：新客户端在 HTTP/2 被禁用时会为 `AgentService/Run` 启用 `wss://api2.cursor.sh/agent/v1/run`（`agent.v1.AgentWebSocketProtocol`）传输。桥接只实现 HTTP 传输，hudsucker 会先用 101 接受升级再把 WebSocket 原样转发到 Cursor 官方，客户端因拿不到本地模型响应而不断重试，界面停在「正在重新连接…」。

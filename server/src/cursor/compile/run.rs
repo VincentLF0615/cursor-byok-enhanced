@@ -75,6 +75,9 @@ pub(crate) struct PrepareDependencies<'a> {
             crate::model::SubagentModelOverride,
         )],
     >,
+    /// Cursor auth/client headers from the transport that opened this Run; the
+    /// official Auto-Review classifier reuses them for the user's account.
+    pub request_headers: &'a [(String, String)],
 }
 
 pub(crate) async fn prepare(
@@ -92,6 +95,7 @@ pub(crate) async fn prepare(
         parent_request_id,
         parent_model,
         parent_overrides,
+        request_headers,
     } = dependencies;
     checkpoint
         .import_prefetched(&request.pre_fetched_blobs)
@@ -150,6 +154,17 @@ pub(crate) async fn prepare(
         context::merge_local_rules(&mut request_context, rules_dir);
     }
     let request_context = request_context;
+    if request_context
+        .env
+        .as_ref()
+        .and_then(|env| env.smart_mode_classifier_auto_mode_enabled)
+        == Some(true)
+    {
+        tracing::info!(
+            conversation_id = %conversation_id,
+            "Auto-Review enabled for Cursor run"
+        );
+    }
     let mcp_mode =
         context::mcp_catalog_mode(request.subagent_type_name.is_some(), &request_context);
     // Compact rendering is a projection detail: the persisted request-context
@@ -385,6 +400,7 @@ pub(crate) async fn prepare(
         &model.model_id,
         subagents_disabled,
         &subagent_model_overrides,
+        request_headers,
     );
     Ok((
         PreparedRun {
@@ -655,6 +671,7 @@ fn exec_context(
         crate::model::SubagentKind,
         crate::model::SubagentModelOverride,
     )],
+    request_headers: &[(String, String)],
 ) -> ExecContext {
     let subagent_model = overrides.first().map(|(_, value)| match value {
         crate::model::SubagentModelOverride::Explicit(model) => {
@@ -680,6 +697,10 @@ fn exec_context(
             .unwrap_or_default(),
         admin_command_denylist: request_context.admin_command_denylist.clone(),
         mcp_routes: context::meta_mcp_routes(request_context),
+        auto_review: crate::cursor::services::auto_review::context_from_request(
+            request_context,
+            request_headers,
+        ),
     }
 }
 
@@ -844,6 +865,7 @@ mod tests {
             &parent.model_id,
             false,
             overrides,
+            &[],
         )
     }
 

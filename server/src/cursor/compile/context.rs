@@ -21,27 +21,59 @@ pub async fn hydrate(
     request: &pb::AgentRunRequest,
     context_sync: &RequestContextSynchronizer,
 ) -> Result<pb::RequestContext> {
-    let mut context = request_context(request).cloned().unwrap_or_default();
-    let Some(parts) = request
+    let parts = request
         .action
         .as_ref()
-        .and_then(|action| action.request_context_parts.as_ref())
-    else {
+        .and_then(|action| action.request_context_parts.as_ref());
+    let conversation_id = request.conversation_id.as_deref().unwrap_or_default();
+    // Headless clients (for example `cursor-agent -p`) can start a
+    // context-bearing action without inlining a RequestContext or uploading
+    // context blobs. Ask the client to compute it through the exec resource
+    // protocol, the same way blob-referenced context is loaded.
+    if parts.is_none()
+        && inline_request_context(request).is_none()
+        && expects_request_context(request)
+    {
+        // The client computes its context locally and answers in milliseconds;
+        // keep the wait short so clients that cannot answer are not stalled.
+        return match context_sync
+            .load_with_timeout(conversation_id, std::time::Duration::from_secs(10))
+            .await
+        {
+            Ok(loaded) => Ok(loaded),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cannot load Cursor request context; continuing without it"
+                );
+                Ok(pb::RequestContext::default())
+            }
+        };
+    }
+    let mut context = request_context(request).cloned().unwrap_or_default();
+    let Some(parts) = parts else {
         if is_background_completion(request) {
-            return context_sync
-                .load(request.conversation_id.as_deref().unwrap_or_default())
-                .await;
+            return context_sync.load(conversation_id).await;
         }
         return Ok(context);
     };
 
     if let Some(current) = context_sync
-        .refresh_if_missing(
-            parts,
-            request.conversation_id.as_deref().unwrap_or_default(),
-        )
+        .refresh_if_missing(parts, conversation_id)
         .await?
     {
+        if current.env.is_some() {
+            context.env = current.env;
+        }
+        if current.user_permissions_auto_run.is_some() {
+            context.user_permissions_auto_run = current.user_permissions_auto_run;
+        }
+        if current.project_permissions_auto_run.is_some() {
+            context.project_permissions_auto_run = current.project_permissions_auto_run;
+        }
+        if current.admin_permissions_auto_run.is_some() {
+            context.admin_permissions_auto_run = current.admin_permissions_auto_run;
+        }
         context.rules = current.rules;
         context.non_file_rules = current.non_file_rules;
         context.cloud_rule = current.cloud_rule;
@@ -178,20 +210,42 @@ pub fn merge_local_rules(context: &mut pb::RequestContext, rules_dir: &Path) {
 }
 
 pub fn request_context(request: &pb::AgentRunRequest) -> Option<&pb::RequestContext> {
-    let action = request.action.as_ref()?;
-    action
-        .request_context_parts
+    request
+        .action
         .as_ref()
+        .and_then(|action| action.request_context_parts.as_ref())
         .and_then(|parts| parts.dynamic_context.as_ref())
-        .or_else(|| match action.action.as_ref()? {
-            pb::conversation_action::Action::UserMessageAction(action) => {
-                action.request_context.as_ref()
-            }
-            pb::conversation_action::Action::ExecutePlanAction(action) => {
-                action.request_context.as_ref()
-            }
-            _ => None,
-        })
+        .or_else(|| inline_request_context(request))
+}
+
+/// Request context carried directly on the conversation action.
+fn inline_request_context(request: &pb::AgentRunRequest) -> Option<&pb::RequestContext> {
+    match request.action.as_ref()?.action.as_ref()? {
+        pb::conversation_action::Action::UserMessageAction(action) => {
+            action.request_context.as_ref()
+        }
+        pb::conversation_action::Action::ExecutePlanAction(action) => {
+            action.request_context.as_ref()
+        }
+        pb::conversation_action::Action::ResumeAction(action) => action.request_context.as_ref(),
+        pb::conversation_action::Action::SubscriptionNotificationAction(action) => {
+            action.request_context.as_ref()
+        }
+        _ => None,
+    }
+}
+
+fn expects_request_context(request: &pb::AgentRunRequest) -> bool {
+    matches!(
+        request
+            .action
+            .as_ref()
+            .and_then(|action| action.action.as_ref()),
+        Some(
+            pb::conversation_action::Action::UserMessageAction(_)
+                | pb::conversation_action::Action::ExecutePlanAction(_)
+        )
+    )
 }
 
 /// How the MCP meta-tool catalogue is rendered into request context.

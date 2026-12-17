@@ -46,6 +46,15 @@ impl RequestContextSynchronizer {
     }
 
     pub(crate) async fn load(&self, conversation_id: &str) -> Result<pb::RequestContext> {
+        self.load_with_timeout(conversation_id, Duration::from_secs(60))
+            .await
+    }
+
+    pub(crate) async fn load_with_timeout(
+        &self,
+        conversation_id: &str,
+        timeout: Duration,
+    ) -> Result<pb::RequestContext> {
         let (sender, receiver) = oneshot::channel();
         let mut pending = self.pending.lock().await;
         if pending.is_some() {
@@ -85,7 +94,7 @@ impl RequestContextSynchronizer {
         let result = tokio::select! {
             result = receiver => result.map_err(|_| Error::Protocol("request context response channel closed".into()))?,
             _ = cancellation.cancelled() => Err(Error::Cancelled),
-            _ = tokio::time::sleep(Duration::from_secs(60)) => Err(Error::Protocol("request context timed out".into())),
+            _ = tokio::time::sleep(timeout) => Err(Error::Protocol("request context timed out".into())),
         };
         if result.is_err() {
             self.pending.lock().await.take();

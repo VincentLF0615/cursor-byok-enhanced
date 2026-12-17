@@ -49,6 +49,8 @@ pub struct ExecContext {
     pub terminals_folder: String,
     pub admin_command_denylist: Vec<String>,
     pub mcp_routes: HashMap<(String, String), McpRoute>,
+    /// Present when the client enabled Run Mode "Auto-Review" for this turn.
+    pub auto_review: Option<crate::cursor::services::auto_review::AutoReviewContext>,
 }
 
 #[derive(Clone, Debug)]

@@ -114,6 +114,13 @@ struct AvailableModel {
     vendor_name: Option<String>,
     #[prost(message, optional, tag = "42")]
     vendor: Option<AvailableModelVendor>,
+    /// Lets Cursor/Grok Build enable Run Mode "Auto-Review": the client only
+    /// offers it when at least one model in the catalogue declares it. The
+    /// bridge engine implements the server-side classifier gate for these
+    /// models (official Cursor classifier by default, Magpie classifier when
+    /// configured in the bridge console).
+    #[prost(bool, optional, tag = "45")]
+    supports_smart_mode_classifier: Option<bool>,
     #[prost(message, repeated, tag = "48")]
     model_picker_badges: Vec<ModelPickerBadge>,
 }
@@ -577,6 +584,7 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
             id: 6,
             display_name: "Cursor".into(),
         }),
+        supports_smart_mode_classifier: Some(true),
         model_picker_badges: vec![ModelPickerBadge {
             label: model
                 .group_name
@@ -814,6 +822,7 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
             id: 6,
             display_name: model.provider_type.clone(),
         }),
+        supports_smart_mode_classifier: Some(true),
         model_picker_badges: vec![ModelPickerBadge {
             label: model.plugin_name.clone(),
             variant: 1,
@@ -886,6 +895,16 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
         }
+    }
+
+    #[test]
+    fn local_models_declare_auto_review_classifier_support() {
+        // Cursor/Grok Build only offers Run Mode "Auto-Review" when a model in
+        // AvailableModels declares supports_smart_mode_classifier (tag 45).
+        assert_eq!(
+            available_model(&model()).supports_smart_mode_classifier,
+            Some(true)
+        );
     }
 
     #[test]

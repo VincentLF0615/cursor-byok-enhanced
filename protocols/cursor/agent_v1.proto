@@ -827,6 +827,12 @@ message BackgroundShellSpawnArgs {
   bool skip_approval = 12;
   optional string conversation_id = 13;
   repeated string admin_command_denylist = 14;
+  optional string request_id = 15;
+  bool suppress_stdin_logging = 16;
+  optional string secret_scope_id = 17;
+  bool smart_mode_classifier_allowed = 18;
+  optional string desktop_lease_actor_id = 19;
+  repeated string secret_scope_ids = 20;
 }
 
 // Copied from: local:agent.v1.BackgroundShellSpawnError (var: Oll)
@@ -6828,6 +6834,11 @@ message ShellArgs {
   optional ShellHookApprovalRequirement hook_approval_requirement = 20;
   optional string conversation_id = 21;
   repeated string admin_command_denylist = 22;
+  optional string request_id = 23;
+  optional string secret_scope_id = 24;
+  bool smart_mode_classifier_allowed = 25;
+  optional string desktop_lease_actor_id = 26;
+  repeated string secret_scope_ids = 27;
 }
 
 // Copied from: local:agent.v1.ShellBackgroundReason (var: npn)
@@ -7179,6 +7190,14 @@ message SmartModeClassifierArgs {
 message SmartModeClassifierConversationMessage {
   string role = 1;
   string content = 2;
+  optional int32 position = 3;
+  repeated SmartModeClassifierInvokedFile invoked_files = 4;
+}
+
+// Copied from: local:agent.v1.SmartModeClassifierInvokedFile
+message SmartModeClassifierInvokedFile {
+  string path = 1;
+  string content = 2;
 }
 
 // Copied from: local:agent.v1.SmartModeClassifierDecision (var: ATl)
@@ -7205,6 +7224,14 @@ message SmartModeClassifierResult {
 message SmartModeClassifierSuccess {
   SmartModeClassifierDecision decision = 1;
   optional string block_reason = 2;
+  optional string proposed_allow_rule = 3;
+  optional string proposed_allow_rule_replaces = 5;
+  optional string blocked_effect = 6;
+  optional bool irreversible = 7;
+  optional string action_description = 8;
+  optional string block_reason_category = 9;
+  optional string jev_path = 10;
+  optional bool high_stakes = 11;
 }
 
 // Copied from: local:agent.v1.SmartModeRiskTarget (var: DTl)

@@ -54,6 +54,7 @@ fn exec_context() -> ExecContext {
         allow_subagents: true,
         subagents_disabled: false,
         mcp_routes: std::collections::HashMap::new(),
+        auto_review: None,
     }
 }
 
@@ -121,7 +122,7 @@ fn dynamic_mcp_call_routes_to_the_captured_exec_message() {
         input_schema: None,
         input_schema_json: None,
     };
-    let message = codec::mcp_request(7, &call, &definition).unwrap();
+    let message = codec::mcp_request(7, &call, &definition, None).unwrap();
     let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = message.message else {
         panic!("expected ExecServerMessage")
     };
@@ -463,7 +464,7 @@ async fn shell_uses_background_timeout_and_preserves_stream_identity() {
         "description": "Start HTTP server"
     });
     let context = exec_context();
-    let request = codec::request(7, &shell, &context).unwrap();
+    let request = codec::request(7, &shell, &context, None).unwrap();
     let Some(pb::agent_server_message::Message::ExecServerMessage(request)) = request.message
     else {
         panic!("expected ExecServerMessage")
@@ -1412,6 +1413,7 @@ fn client_run() -> pb::AgentClientMessage {
                     action: Some(pb::conversation_action::Action::UserMessageAction(
                         pb::UserMessageAction {
                             user_message: Some(user),
+                            request_context: Some(pb::RequestContext::default()),
                             ..Default::default()
                         },
                     )),
