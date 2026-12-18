@@ -120,7 +120,17 @@ pub(super) fn wire_message(
         "role".into(),
         Value::String(role_name(&message.role).into()),
     );
-    root.insert("content".into(), wire_content(&message.content, model)?);
+    root.insert(
+        "content".into(),
+        match message.role {
+            // Cursor checkpoint validation requires system messages to carry a
+            // single string body; an array triggers "System message content
+            // must be a string, got array" when an official model resumes the
+            // conversation.
+            Role::System => wire_system_content(&message.content)?,
+            _ => wire_content(&message.content, model)?,
+        },
+    );
     root.insert("id".into(), Value::String(wire_message_id(message)));
     if let ProjectedContent::Assistant { calls, .. } = &message.content {
         let mut cursor = Map::new();
@@ -191,6 +201,20 @@ fn wire_message_id(message: &ProjectedMessage) -> String {
         ProjectedContent::ToolResult(result) => result.call_id.clone(),
         ProjectedContent::Parts(_) => message.message_id.clone(),
     }
+}
+
+fn wire_system_content(content: &ProjectedContent) -> Result<Value> {
+    let ProjectedContent::Parts(parts) = content else {
+        return Err(Error::Protocol(
+            "Cursor system message is not textual content".into(),
+        ));
+    };
+    let [ContentPart::Text { text }] = parts.as_slice() else {
+        return Err(Error::Protocol(
+            "Cursor system message must be one text part".into(),
+        ));
+    };
+    Ok(Value::String(text.clone()))
 }
 
 fn wire_content(content: &ProjectedContent, model: &str) -> Result<Value> {

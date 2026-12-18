@@ -8,7 +8,11 @@ use crate::model::{
     ProjectedMessage, ProviderReplayState, Role, ToolCall, ToolResultContent, ToolRoundAssistant,
 };
 
-use super::{decode, decode_pending, encode::wire_message, staged_tool_round};
+use super::{
+    decode, decode_pending,
+    encode::{stable_messages, wire_message},
+    staged_tool_round,
+};
 
 #[test]
 fn pending_tool_round_is_one_complete_assistant_message_and_round_trips() {
@@ -268,4 +272,71 @@ fn opaque_cursor_reasoning_signature_round_trips_without_decoding() {
     let projected = project_messages(&[message]).unwrap();
     let encoded = wire_message(&projected[0], "model", None).unwrap();
     assert_eq!(encoded["content"][0]["signature"], signature);
+}
+
+#[test]
+fn system_root_encodes_content_as_string_and_round_trips() {
+    let wire = stable_messages("You are a coding assistant.", &[], "model").unwrap();
+    assert_eq!(wire.len(), 1);
+    let encoded: Value = serde_json::from_slice(&wire[0]).unwrap();
+    assert_eq!(encoded["role"], "system");
+    assert_eq!(encoded["id"], "system");
+    assert_eq!(
+        encoded["content"],
+        Value::String("You are a coding assistant.".into())
+    );
+    assert!(encoded["content"].is_string());
+
+    let decoded = decode(&wire[0], "cursor-root:system".into()).unwrap();
+    assert_eq!(decoded.role, Role::System);
+    let MessageContent::Parts { parts } = &decoded.content else {
+        panic!("expected system message parts");
+    };
+    assert_eq!(
+        parts,
+        &vec![ContentPart::Text {
+            text: "You are a coding assistant.".into(),
+        }]
+    );
+}
+
+#[test]
+fn legacy_array_system_root_still_decodes() {
+    let wire = json!({
+        "role": "system",
+        "id": "system",
+        "content": [{"type": "text", "text": "legacy instructions"}],
+    });
+    let decoded = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:legacy-system".into(),
+    )
+    .unwrap();
+    assert_eq!(decoded.role, Role::System);
+    assert!(matches!(
+        &decoded.content,
+        MessageContent::Parts { parts }
+            if parts == &vec![ContentPart::Text {
+                text: "legacy instructions".into(),
+            }]
+    ));
+}
+
+#[test]
+fn system_message_rejects_non_text_content() {
+    let message = ProjectedMessage {
+        message_id: "system".into(),
+        role: Role::System,
+        content: ProjectedContent::Parts(vec![ContentPart::Image {
+            mime_type: "image/png".into(),
+            data: vec![1, 2, 3],
+        }]),
+    };
+    let error = wire_message(&message, "model", None).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Cursor system message must be one text part"),
+        "unexpected error: {error}"
+    );
 }

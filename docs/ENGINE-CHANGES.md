@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.39**，对应插件 `0.2.88`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.40**，对应插件 `0.2.90`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -108,6 +108,16 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ---
 
+### 1.9 Checkpoint system 消息编码为字符串（issue #36）
+
+**现象**：在 Magpie 模型中建立的会话切回官方模型（或混用模型）继续发送消息时，Cursor 报 `Invalid conversation message: System message content must be a string, got array`（`ERROR_CUSTOM_MESSAGE`）。仅使用 Magpie 模型继续对话时不报错。
+
+**机制**（`server/src/cursor/checkpoint/messages/encode.rs`）：
+
+- `stable_messages()` 将引擎系统提示词作为 `id="system"` 的 root message 写入 checkpoint，内容为单个 `ContentPart::Text`；
+- 旧实现 `wire_content()` 对所有 `ProjectedContent::Parts` 统一输出数组 `[{"type":"text","text":...}]`。Cursor 客户端/官方后端要求 `role:"system"` 的 `content` 必须是字符串；官方模型请求会经 KV `GetBlob` 读取该 root blob 并校验，直接返回 `InvalidArgument`；
+- `wire_message()` 现在对 `Role::System` 调用 `wire_system_content()`，要求单个文本 part 并输出 `Value::String`；`decode_text()` 原本兼容字符串与旧数组，已有会话可正常读取。旧 checkpoint 在受影响会话中用 Magpie 模型再发送一轮即可重写 system root 为字符串。
+
 ## 2. 无头入口与生命周期
 
 ### 2.1 `cursor-magpie-bridge`
@@ -116,7 +126,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.39
+  --version          → 输出 0.2.40
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -136,7 +146,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.39`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.40`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -400,7 +410,7 @@ is_background =
 | `conversation` | 完成通知重试不产生第二次模型请求、活跃流合并、重复完成结束自己的流 |
 | `tools/.../render` | 同步 / 模型意图 / 客户端 background_reason 三种组合 |
 | `model/projection`、`run/compaction` | 只保留最新 request-context、紧凑投影满足预算 |
-| `checkpoint`、`tests/interrupt` | 完成状态回写、`request_context_override` 字段兼容 |
+| `checkpoint`、`tests/interrupt` | 完成状态回写、`request_context_override` 字段兼容、system root 字符串编码与旧数组解码 |
 | `services/auto_review`、`tools`、`tests/auto_review` | 分类器配置/目标/上下文/结果映射、工具编码与派发、官方转发、本地端点、无内联上下文加载 |
 | `store::settings`、`model::configuration` | 审核设置持久化/校验、空备注回退显示名称 |
 

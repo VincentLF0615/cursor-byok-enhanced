@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.40 — 2026-12-18
+
+- **修复（checkpoint 中 system 消息被编码为数组，issue #36）**：`cursor/checkpoint/messages/encode.rs` 的 `stable_messages()` 将系统提示词构造成 `ProjectedContent::Parts([Text])`，`wire_message()` 对所有角色统一调用 `wire_content()`，将 `Parts` 序列化为数组 `[{"type":"text",...}]`。Magpie 会话写入的 system root 因此为数组；切回官方模型或混用模型继续对话时，Cursor 校验 blob 会报 `Invalid conversation message: System message content must be a string, got array`。
+- **修复方式**：`wire_message()` 对 `Role::System` 走专用 `wire_system_content()`，要求单个文本 part 并输出 `Value::String`；`user` / `assistant` / `tool` 编码保持不变。`decode_text()` 本就同时支持字符串与旧数组格式，已有 checkpoint 可正常读取；旧会话先用 Magpie 模型发送一轮即可由引擎重写为字符串 system root。
+- **测试**：新增 system root 字符串编码与解码往返、旧数组 system root 仍可解码、system 非文本内容报错用例；`cargo test -p cursor-server`、严格 clippy 通过；真机验证 Magpie 新 checkpoint 切官方模型不再报错。
+- 版本号升至 0.2.40。
+
 ## 1.0.6 — 2026-12-18
 
 - **新增（桌面设置页的 Agent Review / Auto-Review 配置）**：参考桥接控制台，在「设置」页新增两张卡片，保存后桌面端引擎立即生效，无需重启应用：
