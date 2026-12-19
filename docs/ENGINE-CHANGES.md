@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.40**，对应插件 `0.2.90`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.41**，对应插件 `0.2.92`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -118,6 +118,19 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - 旧实现 `wire_content()` 对所有 `ProjectedContent::Parts` 统一输出数组 `[{"type":"text","text":...}]`。Cursor 客户端/官方后端要求 `role:"system"` 的 `content` 必须是字符串；官方模型请求会经 KV `GetBlob` 读取该 root blob 并校验，直接返回 `InvalidArgument`；
 - `wire_message()` 现在对 `Role::System` 调用 `wire_system_content()`，要求单个文本 part 并输出 `Value::String`；`decode_text()` 原本兼容字符串与旧数组，已有会话可正常读取。旧 checkpoint 在受影响会话中用 Magpie 模型再发送一轮即可重写 system root 为字符串。
 
+### 1.10 `RunSSE`/`RunPoll` 路由等待超时（issue #38）
+
+**现象**：引擎重启（控制台改设置、升级、崩溃自愈）后，客户端对旧会话的旧 `request_id` 续接 `RunSSE`/`RunPoll`（不重发 `BidiAppend`）时请求永不返回；界面停在「Planning next moves」+ Stop，手动 Stop 后才恢复输入。新窗口 / 新分支发送新的 `BidiAppend` 会注册路由，因此正常。
+
+**机制**（`server/src/cursor/transport/registry.rs`、`server/src/api/cursor/handlers.rs`）：
+
+- 路由表 `local` / `upstream` 只在进程内存中；`wait_route()` 原来对未知 `request_id` 无限等待；
+- `wait_route()` 现在最多等待 20 秒（`TransportRegistry::set_route_wait_timeout()` 可调，测试注入短值），等不到 `BidiAppend`/HTTP2 `Run` 注册路由时返回 `None`；
+- `RunSSE` / `RunPoll` 超时后返回 HTTP 200 的 Connect `not_found` end-stream 错误帧（`route_unavailable_response`），message 为「run request is no longer available; the bridge engine may have restarted」，并记录 warn 日志（含 `request_id`、`timeout_ms`）与 trace 结束原因；客户端据此结束挂起的 run，而不是无限等待或反复重连；
+- 正常「流先于 append 打开」的竞态仍在窗口内等待路由后继续。
+
+**测试**：`server/tests/protocol_modes.rs` 新增两个未知 `request_id` 超时用例（`RunSSE` 与 `RunPoll` 均返回 `not_found` 结束帧）。
+
 ## 2. 无头入口与生命周期
 
 ### 2.1 `cursor-magpie-bridge`
@@ -126,7 +139,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.40
+  --version          → 输出 0.2.41
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -146,7 +159,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.40`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.41`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 

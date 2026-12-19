@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.41 — 2026-12-19
+
+- **修复（issue #38：引擎重启或旧会话重连后 RunSSE/RunPoll 永久悬挂）**：`TransportRegistry::wait_route()` 等不到 BidiAppend/Run 注册路由时会无限等待。引擎的路由表（`local` / `upstream`）只在进程内存中：引擎重启（控制台改设置、升级、崩溃自愈）或旧 transport 结束后，客户端若对旧 `request_id` 续接 `RunSSE`/`RunPoll` 而不重发 `BidiAppend`，请求连响应头都不返回，界面停在「Planning next moves」直到手动 Stop，而新窗口/新分支因发出新的 append 建立路由仍正常。
+- **修复方式**：`TransportRegistry::wait_route()` 改为有界等待（默认 20 秒，`set_route_wait_timeout()` 可调，测试用短窗口），超时返回 `None`；`RunSSE` / `RunPoll` handler 超时后返回 HTTP 200 的 Connect `not_found` 结束帧（`route_unavailable_response`，message 提示请求已不可用、引擎可能已重启），并记录 `no append registered a route before the wait timeout` warn 日志（含 `request_id` / `timeout_ms`）与 trace 结束原因。正常「流先于 append 到达」的竞态（`RunPoll`/`RunSSE` 先打开、append 随后注册路由）仍在等待窗口内正常恢复，不受影响。
+- **测试**：新增 `run_sse_for_an_unknown_request_ends_with_not_found_after_route_timeout`、`run_poll_for_an_unknown_request_ends_with_not_found_after_route_timeout`（`server/tests/protocol_modes.rs`）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全部通过。
+- 版本号升至 0.2.41。
+
 ## 0.2.40 — 2026-12-18
 
 - **修复（checkpoint 中 system 消息被编码为数组，issue #36）**：`cursor/checkpoint/messages/encode.rs` 的 `stable_messages()` 将系统提示词构造成 `ProjectedContent::Parts([Text])`，`wire_message()` 对所有角色统一调用 `wire_content()`，将 `Parts` 序列化为数组 `[{"type":"text",...}]`。Magpie 会话写入的 system root 因此为数组；切回官方模型或混用模型继续对话时，Cursor 校验 blob 会报 `Invalid conversation message: System message content must be a string, got array`。

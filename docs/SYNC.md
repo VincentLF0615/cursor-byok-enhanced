@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.40`，发布标签 `engine-0.2.40`
+- 当前引擎版本：`0.2.41`，发布标签 `engine-0.2.41`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.40 -m "cursor-byok-enhanced engine 0.2.40"
+git tag -a engine-0.2.41 -m "cursor-byok-enhanced engine 0.2.41"
 git push origin main
-git push origin engine-0.2.40
+git push origin engine-0.2.41
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.40
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.40 --depth 1 \
+git clone --branch engine-0.2.41 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.41` | `0.2.92` | `RunSSE`/`RunPoll` 未知 `request_id` 的路由等待改为有界（默认 20 秒），超时返回 Connect `not_found` 结束帧，修复引擎重启或旧会话重连后永久挂在「Planning next moves」（issue #38） |
 | `0.2.40` | `0.2.90` | 修复 checkpoint system 消息编码为数组导致官方模型继续会话报 `System message content must be a string, got array`（issue #36）；system root 输出字符串，旧会话用 Magpie 模型发送一轮即可重写 |
 | `0.2.39` | —（桌面 1.0.6） | 桌面端 Agent Review / Auto-Review 设置持久化与实时生效、审核模型支持内置 hash/模型 id/插件模型、模型备注可选回退显示名称 |
 | `0.2.38` | `0.2.88` | Auto-Review 分类器接管（官方直通 + Magpie 本地分类 + 本地 `ClassifyAgentAutoReview` 端点），模型目录声明 `supports_smart_mode_classifier`，无上下文 Run 通过 exec 协议取上下文（issue #34） |

@@ -321,3 +321,76 @@ async fn run_poll_forwards_upstream_runs_and_passes_the_response_through() {
         ["/agent.v1.AgentService/RunPoll"]
     );
 }
+
+fn end_stream_error(body: &[u8]) -> serde_json::Value {
+    let frames = connect::decode_frames(body).unwrap();
+    let (flags, payload) = frames
+        .last()
+        .expect("response carries one end-stream frame");
+    assert_ne!(flags & connect::END_STREAM_FLAG, 0);
+    serde_json::from_slice(payload).unwrap()
+}
+
+#[tokio::test]
+async fn run_sse_for_an_unknown_request_ends_with_not_found_after_route_timeout() {
+    let (_directory, registry, clients, _model_hash) = registry_with_model().await;
+    registry.set_route_wait_timeout(Duration::from_millis(50));
+    let app = cursor::router(registry.clone(), clients).unwrap();
+    let started = std::time::Instant::now();
+    let response = post_wire(
+        app,
+        "/agent.v1.AgentService/RunSSE",
+        connect::encode_message(&agent::BidiRequestId {
+            request_id: "unknown-sse-request".into(),
+        })
+        .unwrap()
+        .to_vec(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let error = end_stream_error(&body);
+    assert_eq!(error["error"]["code"], "not_found");
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no longer available"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn run_poll_for_an_unknown_request_ends_with_not_found_after_route_timeout() {
+    let (_directory, registry, clients, _model_hash) = registry_with_model().await;
+    registry.set_route_wait_timeout(Duration::from_millis(50));
+    let app = cursor::router(registry.clone(), clients).unwrap();
+    let started = std::time::Instant::now();
+    let response = post_wire(
+        app,
+        "/agent.v1.AgentService/RunPoll",
+        poll_body("unknown-poll-request", true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/connect+proto")
+    );
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let error = end_stream_error(&body);
+    assert_eq!(error["error"]["code"], "not_found");
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no longer available"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}

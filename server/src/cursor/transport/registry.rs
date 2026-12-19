@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -29,9 +30,18 @@ pub struct TransportRegistry {
     inner: Arc<RegistryInner>,
 }
 
+/// How long RunSSE/RunPoll waits for the append that decides the route before
+/// answering with a terminal error. A client reconnecting to a request that
+/// belonged to a previous engine process never gets another append; without
+/// this bound its stream would stay open forever and the UI stuck in
+/// "planning next moves". 20 seconds leaves room for the normal race where the
+/// stream opens slightly before the append arrives.
+const DEFAULT_ROUTE_WAIT: Duration = Duration::from_millis(20_000);
+
 struct RegistryInner {
     local: Mutex<HashMap<String, LocalTransport>>,
     next_local_generation: AtomicU64,
+    route_wait_ms: AtomicU64,
     upstream: Mutex<HashMap<String, u64>>,
     /// Next `BidiPollResponse.seqno` for each run served through RunPoll.
     /// The output hub replays history to every new subscription, so this
@@ -122,6 +132,7 @@ impl TransportRegistry {
             inner: Arc::new(RegistryInner {
                 local: Mutex::new(HashMap::new()),
                 next_local_generation: AtomicU64::new(1),
+                route_wait_ms: AtomicU64::new(DEFAULT_ROUTE_WAIT.as_millis() as u64),
                 upstream: Mutex::new(HashMap::new()),
                 poll_sequences: Mutex::new(HashMap::new()),
                 route_changed: Notify::new(),
@@ -309,19 +320,40 @@ impl TransportRegistry {
             .await;
     }
 
-    pub async fn wait_route(&self, request_id: &str) -> TransportRoute {
-        loop {
-            let changed = self.inner.route_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.inner.local.lock().await.contains_key(request_id) {
-                return TransportRoute::Local;
+    /// Overrides how long RunSSE/RunPoll waits for the append that decides the
+    /// route. Tests use a short window so the timeout path runs quickly.
+    pub fn set_route_wait_timeout(&self, timeout: Duration) {
+        let millis = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.inner.route_wait_ms.store(millis, Ordering::Relaxed);
+    }
+
+    pub fn route_wait_timeout(&self) -> Duration {
+        Duration::from_millis(self.inner.route_wait_ms.load(Ordering::Relaxed).max(1))
+    }
+
+    /// Waits until the request route is decided, giving up after
+    /// [`Self::route_wait_timeout`]. `None` means no append registered the
+    /// request in time (for example a reconnect to a request owned by a
+    /// previous engine process): callers must end the stream with a terminal
+    /// error instead of leaving it open.
+    pub async fn wait_route(&self, request_id: &str) -> Option<TransportRoute> {
+        tokio::time::timeout(self.route_wait_timeout(), async {
+            loop {
+                let changed = self.inner.route_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self.inner.local.lock().await.contains_key(request_id) {
+                    return TransportRoute::Local;
+                }
+                if let Some(generation) = self.inner.upstream.lock().await.get(request_id).copied()
+                {
+                    return TransportRoute::Upstream(generation);
+                }
+                changed.await;
             }
-            if let Some(generation) = self.inner.upstream.lock().await.get(request_id).copied() {
-                return TransportRoute::Upstream(generation);
-            }
-            changed.await;
-        }
+        })
+        .await
+        .ok()
     }
 
     pub fn finish_upstream(&self, request_id: String, generation: u64) {

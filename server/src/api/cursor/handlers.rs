@@ -254,6 +254,33 @@ async fn is_connected() -> Result<Response<Body>> {
     Ok(response)
 }
 
+/// Ends a RunSSE/RunPoll request that never got a route within the wait
+/// window. The Connect error end-stream is the same terminal frame a failed
+/// local run emits, so the client stops waiting (and can surface the
+/// interrupted state) instead of reconnecting forever.
+fn route_unavailable_response(content_type: &'static str) -> Response<Body> {
+    use crate::cursor::protocol::connect::{ConnectCode, ConnectStreamError};
+    let error = ConnectStreamError {
+        code: ConnectCode::NotFound,
+        message: "run request is no longer available; the bridge engine may have restarted".into(),
+        details: Vec::new(),
+    };
+    let frame =
+        connect::encode_error_end_stream(&error).unwrap_or_else(|_| connect::encode_end_stream());
+    let mut response = Response::new(Body::from(frame));
+    *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+        .headers_mut()
+        .insert("connect-protocol-version", HeaderValue::from_static("1"));
+    response
+}
+
 async fn run_sse_handler(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
@@ -261,7 +288,6 @@ async fn run_sse_handler(
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
     let request: agent::BidiRequestId = connect::decode_unary(&body)?;
-    let route = registry.wait_route(&request.request_id).await;
     let trace = registry.trace(&request.request_id);
     trace.resume();
     trace.request(
@@ -269,6 +295,16 @@ async fn run_sse_handler(
         body.clone(),
         serde_json::json!({"request_id": request.request_id}),
     );
+    let Some(route) = registry.wait_route(&request.request_id).await else {
+        tracing::warn!(
+            request_id = %request.request_id,
+            timeout_ms = registry.route_wait_timeout().as_millis() as u64,
+            "no append registered a route before the wait timeout; ending RunSSE with not_found"
+        );
+        trace.response_started(StatusCode::OK.as_u16());
+        trace.finish(Some("route wait timed out"));
+        return Ok(route_unavailable_response("text/event-stream"));
+    };
     match route {
         crate::cursor::transport::TransportRoute::Local => {
             run_sse::stream(&registry, &request.request_id).await
@@ -305,7 +341,6 @@ async fn run_poll_handler(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| crate::Error::Protocol("RunPoll request_id is required".into()))?
         .to_owned();
-    let route = registry.wait_route(&request_id).await;
     let trace = registry.trace(&request_id);
     trace.resume();
     trace.request(
@@ -313,6 +348,16 @@ async fn run_poll_handler(
         body.clone(),
         serde_json::json!({"request_id": request_id}),
     );
+    let Some(route) = registry.wait_route(&request_id).await else {
+        tracing::warn!(
+            request_id = %request_id,
+            timeout_ms = registry.route_wait_timeout().as_millis() as u64,
+            "no append registered a route before the wait timeout; ending RunPoll with not_found"
+        );
+        trace.response_started(StatusCode::OK.as_u16());
+        trace.finish(Some("route wait timed out"));
+        return Ok(route_unavailable_response("application/connect+proto"));
+    };
     match route {
         crate::cursor::transport::TransportRoute::Local => {
             run_poll::stream(&registry, &request_id).await
