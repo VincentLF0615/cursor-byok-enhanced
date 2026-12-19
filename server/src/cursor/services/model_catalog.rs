@@ -1,8 +1,16 @@
 //! Publishes the configured model catalog to Cursor.
+use std::{
+    fs,
+    io::Read,
+    path::PathBuf,
+    sync::{Mutex, MutexGuard, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
 use axum::{
     body::{Body, Bytes},
     extract::{Extension, State},
-    http::{header, HeaderValue, Request, Response, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode},
 };
 use bytes::{BufMut, BytesMut};
 use prost::Message;
@@ -307,6 +315,237 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
 #[derive(Clone, Copy)]
 pub struct LocalCatalogOnly;
 
+/// How long a cached official catalogue stays usable after the last successful
+/// upstream response. Long enough to bridge restarts and transient upstream
+/// outages; authentication rejections never read the cache, so a signed-out
+/// user never sees subscription models.
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const CATALOG_CACHE_MAGIC: &[u8; 5] = b"MCAT1";
+
+#[derive(Clone)]
+struct CachedCatalogue {
+    framed: bool,
+    content_type: Option<String>,
+    saved_at_ms: u64,
+    payload: Bytes,
+}
+
+struct CacheState {
+    entry: Option<CachedCatalogue>,
+    disk_checked: bool,
+}
+
+/// Remembers the last successful official catalogue payload for one endpoint.
+///
+/// When the official catalogue request fails (network error, 5xx, 429 or an
+/// undecodable frame) the fallback merges this cached official payload with
+/// the current local catalogue instead of answering with a local-only one.
+/// A local-only response is a complete, valid catalogue for the client: it
+/// drops the disabled-model preferences of every missing official model and
+/// resets a selected official model back to Auto (issue #40).
+pub(crate) struct CatalogCache {
+    key: &'static str,
+    file: Option<PathBuf>,
+    state: Mutex<CacheState>,
+}
+
+impl CatalogCache {
+    #[cfg(test)]
+    fn memory(key: &'static str) -> Self {
+        Self {
+            key,
+            file: None,
+            state: Mutex::new(CacheState {
+                entry: None,
+                disk_checked: true,
+            }),
+        }
+    }
+
+    fn managed(key: &'static str) -> Self {
+        // 不在构造时创建目录：默认（仅本地目录）模式从不写入缓存。
+        let file = crate::config::managed_data_dir()
+            .ok()
+            .map(|dir| dir.join("model-catalog").join(format!("{key}.bin")));
+        Self {
+            key,
+            file: file.clone(),
+            state: Mutex::new(CacheState {
+                entry: None,
+                disk_checked: file.is_none(),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_dir(key: &'static str, dir: &std::path::Path) -> Self {
+        let file = Some(dir.join(format!("{key}.bin")));
+        Self {
+            key,
+            file: file.clone(),
+            state: Mutex::new(CacheState {
+                entry: None,
+                disk_checked: file.is_none(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CacheState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn store(&self, framed: bool, payload: &[u8], content_type: Option<&str>, saved_at_ms: u64) {
+        if payload.is_empty() {
+            return;
+        }
+        let entry = CachedCatalogue {
+            framed,
+            content_type: content_type.map(str::to_owned),
+            saved_at_ms,
+            payload: Bytes::copy_from_slice(payload),
+        };
+        let encoded = encode_cached_catalogue(&entry);
+        let mut state = self.lock();
+        state.entry = Some(entry);
+        state.disk_checked = true;
+        let Some(file) = self.file.as_deref() else {
+            return;
+        };
+        if let Some(parent) = file.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                tracing::warn!(
+                    %error,
+                    key = self.key,
+                    path = %parent.display(),
+                    "cannot create catalogue cache directory"
+                );
+                return;
+            }
+        }
+        let temporary = file.with_extension("bin.tmp");
+        if let Err(error) =
+            fs::write(&temporary, &encoded).and_then(|()| fs::rename(&temporary, file))
+        {
+            tracing::warn!(
+                %error,
+                key = self.key,
+                path = %file.display(),
+                "cannot persist official catalogue cache"
+            );
+        }
+    }
+
+    fn load(&self, now_ms: u64) -> Option<CachedCatalogue> {
+        let mut state = self.lock();
+        if !state.disk_checked {
+            state.disk_checked = true;
+            if let Some(file) = self.file.as_deref() {
+                match fs::read(file) {
+                    Ok(bytes) => match decode_cached_catalogue(&bytes) {
+                        Some(entry) => state.entry = Some(entry),
+                        None => tracing::warn!(
+                            key = self.key,
+                            path = %file.display(),
+                            "ignoring malformed official catalogue cache"
+                        ),
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => tracing::warn!(
+                        %error,
+                        key = self.key,
+                        path = %file.display(),
+                        "cannot read official catalogue cache"
+                    ),
+                }
+            }
+        }
+        let entry = state.entry.clone()?;
+        if now_ms.saturating_sub(entry.saved_at_ms) > CATALOG_CACHE_TTL.as_millis() as u64 {
+            state.entry = None;
+            return None;
+        }
+        Some(entry)
+    }
+}
+
+fn available_catalog_cache() -> &'static CatalogCache {
+    static CACHE: OnceLock<CatalogCache> = OnceLock::new();
+    CACHE.get_or_init(|| CatalogCache::managed("available_models"))
+}
+
+fn usable_catalog_cache() -> &'static CatalogCache {
+    static CACHE: OnceLock<CatalogCache> = OnceLock::new();
+    CACHE.get_or_init(|| CatalogCache::managed("usable_models"))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn encode_cached_catalogue(entry: &CachedCatalogue) -> Vec<u8> {
+    let content_type = entry.content_type.as_deref().unwrap_or("").as_bytes();
+    let content_type = &content_type[..content_type.len().min(u16::MAX as usize)];
+    let mut out = Vec::with_capacity(16 + content_type.len() + entry.payload.len());
+    out.extend_from_slice(CATALOG_CACHE_MAGIC);
+    out.push(u8::from(entry.framed));
+    out.extend_from_slice(&entry.saved_at_ms.to_be_bytes());
+    out.extend_from_slice(&(content_type.len() as u16).to_be_bytes());
+    out.extend_from_slice(content_type);
+    out.extend_from_slice(&entry.payload);
+    out
+}
+
+fn decode_cached_catalogue(bytes: &[u8]) -> Option<CachedCatalogue> {
+    if bytes.len() < 16 || &bytes[..5] != CATALOG_CACHE_MAGIC {
+        return None;
+    }
+    let framed = match bytes[5] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let saved_at_ms = u64::from_be_bytes(bytes[6..14].try_into().ok()?);
+    if saved_at_ms == 0 {
+        return None;
+    }
+    let content_type_len = u16::from_be_bytes(bytes[14..16].try_into().ok()?) as usize;
+    let content_type_end = 16usize.checked_add(content_type_len)?;
+    if content_type_end >= bytes.len() {
+        return None;
+    }
+    let content_type = std::str::from_utf8(&bytes[16..content_type_end])
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Some(CachedCatalogue {
+        framed,
+        content_type,
+        saved_at_ms,
+        payload: Bytes::copy_from_slice(&bytes[content_type_end..]),
+    })
+}
+
+/// Transient upstream failures fall back to the cached official catalogue;
+/// authentication and permission failures (`401`/`403` and other client
+/// errors) keep the historical local-only fallback so subscription models are
+/// not resurrected for a signed-out or unauthorized user.
+fn fallback_uses_cache(status: StatusCode) -> bool {
+    status.is_server_error()
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::REQUEST_TIMEOUT
+}
+
+fn response_content_type(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+}
+
 pub async fn available_models(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
@@ -336,7 +575,13 @@ pub async fn available_models(
     }
     .with_local_picker(local_only.is_some())
     .encode_to_vec();
-    catalog_response(local, local_only, proxy::forward_buffered(&proxy, request)).await
+    catalog_response(
+        local,
+        local_only,
+        available_catalog_cache(),
+        proxy::forward_buffered(&proxy, request),
+    )
+    .await
 }
 
 pub async fn usable_models(
@@ -363,7 +608,13 @@ pub async fn usable_models(
             .collect(),
     }
     .encode_to_vec();
-    catalog_response(local, local_only, proxy::forward_buffered(&proxy, request)).await
+    catalog_response(
+        local,
+        local_only,
+        usable_catalog_cache(),
+        proxy::forward_buffered(&proxy, request),
+    )
+    .await
 }
 
 pub async fn default_model_for_cli(
@@ -472,48 +723,112 @@ fn default_model_nudge_response(
 async fn catalog_response(
     local: Vec<u8>,
     local_only: Option<Extension<LocalCatalogOnly>>,
+    cache: &CatalogCache,
     upstream: impl std::future::Future<Output = Result<proxy::BufferedResponse>>,
 ) -> Result<Response<Body>> {
     if local_only.is_some() {
         return Ok(local_response(local));
     }
     match upstream.await {
-        // 合并失败（压缩帧、无法解析的上游报文等）不能把 500 抛给 Cursor，
-        // 否则模型菜单会整体不可用；保留本地目录是安全降级。
-        Ok(upstream) => match merge_response(upstream, local.clone()) {
-            Ok(response) => Ok(response),
+        Ok(upstream) if upstream.status.is_success() => match unary_payload(&upstream.body) {
+            Ok((framed, payload)) => {
+                cache.store(
+                    framed,
+                    &payload,
+                    response_content_type(&upstream.headers),
+                    now_ms(),
+                );
+                Ok(merge_buffered(upstream, framed, &payload, &local))
+            }
+            // 合并失败（压缩帧解压失败、无法解析的上游报文等）不能把 500
+            // 抛给 Cursor，否则模型菜单会整体不可用；有缓存时使用上一次的
+            // 官方目录，避免纯本地目录让客户端清掉官方模型偏好（issue #40）。
             Err(error) => {
-                tracing::warn!(%error, "Cursor catalog merge failed; using local catalog");
-                Ok(local_response(local))
+                tracing::warn!(%error, "Cursor catalog merge failed");
+                Ok(cached_or_local_response(
+                    cache,
+                    local,
+                    "Cursor catalog merge failed",
+                ))
             }
         },
-        Err(error) => {
-            tracing::warn!(%error, "Cursor catalog upstream unavailable; using local catalog");
+        Ok(upstream) if fallback_uses_cache(upstream.status) => {
+            tracing::warn!(
+                status = %upstream.status,
+                "Cursor catalog upstream rejected request"
+            );
+            Ok(cached_or_local_response(
+                cache,
+                local,
+                "Cursor catalog upstream rejected request",
+            ))
+        }
+        Ok(upstream) => {
+            // 401/403 等鉴权或客户端错误不读取缓存：登出或无权限的用户
+            // 不应看到订阅模型。
+            tracing::warn!(
+                status = %upstream.status,
+                "Cursor catalog upstream rejected request; using local catalog"
+            );
             Ok(local_response(local))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Cursor catalog upstream unavailable");
+            Ok(cached_or_local_response(
+                cache,
+                local,
+                "Cursor catalog upstream unavailable",
+            ))
         }
     }
 }
 
-fn merge_response(upstream: proxy::BufferedResponse, extra: Vec<u8>) -> Result<Response<Body>> {
-    if !upstream.status.is_success() {
-        tracing::warn!(status = %upstream.status, "Cursor model catalog upstream rejected request; using local catalog");
-        return Ok(local_response(extra));
+fn cached_or_local_response(cache: &CatalogCache, local: Vec<u8>, reason: &str) -> Response<Body> {
+    let Some(entry) = cache.load(now_ms()) else {
+        tracing::warn!("{}; using local catalog", reason);
+        return local_response(local);
+    };
+    tracing::warn!(
+        saved_at_ms = entry.saved_at_ms,
+        "{}; using cached official catalog",
+        reason
+    );
+    let mut headers = HeaderMap::new();
+    let content_type = entry.content_type.as_deref().unwrap_or("application/proto");
+    if let Ok(value) = HeaderValue::from_str(content_type) {
+        headers.insert(header::CONTENT_TYPE, value);
     }
-    let (framed, payload) = unary_payload(&upstream.body)?;
-    let body = if framed {
+    let upstream = proxy::BufferedResponse {
+        status: StatusCode::OK,
+        headers,
+        body: Bytes::new(),
+    };
+    upstream.with_body(merged_body(entry.framed, &entry.payload, &local))
+}
+
+fn merge_buffered(
+    upstream: proxy::BufferedResponse,
+    framed: bool,
+    payload: &[u8],
+    extra: &[u8],
+) -> Response<Body> {
+    upstream.with_body(merged_body(framed, payload, extra))
+}
+
+fn merged_body(framed: bool, payload: &[u8], extra: &[u8]) -> Bytes {
+    if framed {
         let mut merged = BytesMut::with_capacity(5 + payload.len() + extra.len());
         merged.put_u8(0);
         merged.put_u32((payload.len() + extra.len()) as u32);
         merged.extend_from_slice(payload);
-        merged.extend_from_slice(&extra);
+        merged.extend_from_slice(extra);
         merged.freeze()
     } else {
         let mut merged = BytesMut::with_capacity(payload.len() + extra.len());
         merged.extend_from_slice(payload);
-        merged.extend_from_slice(&extra);
+        merged.extend_from_slice(extra);
         merged.freeze()
-    };
-    Ok(upstream.with_body(body))
+    }
 }
 
 fn local_response(body: Vec<u8>) -> Response<Body> {
@@ -526,21 +841,31 @@ fn local_response(body: Vec<u8>) -> Response<Body> {
     response
 }
 
-fn unary_payload(body: &Bytes) -> Result<(bool, &[u8])> {
+fn unary_payload(body: &Bytes) -> Result<(bool, Bytes)> {
     if body.len() < 5 {
-        return Ok((false, body));
+        return Ok((false, body.clone()));
     }
     let flags = body[0];
     let length = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
     if length != body.len() - 5 {
-        return Ok((false, body));
+        return Ok((false, body.clone()));
     }
-    if flags != 0 {
-        return Err(Error::Protocol(format!(
+    match flags {
+        0 => Ok((true, body.slice(5..))),
+        // Connect/gRPC 压缩帧（flag bit 0）：请求已声明 identity，但个别
+        // 代理仍会压缩；解压后按未压缩帧合并返回。
+        1 => {
+            let mut decoder = flate2::read::GzDecoder::new(&body[5..]);
+            let mut payload = Vec::new();
+            decoder.read_to_end(&mut payload).map_err(|error| {
+                Error::Protocol(format!("cannot decompress model catalog frame: {error}"))
+            })?;
+            Ok((true, Bytes::from(payload)))
+        }
+        _ => Err(Error::Protocol(format!(
             "cannot merge compressed or terminal model catalog frame: flags={flags}"
-        )));
+        ))),
     }
-    Ok((true, &body[5..]))
 }
 
 fn available_model(model: &ModelConfig) -> AvailableModel {
@@ -1027,9 +1352,14 @@ mod tests {
                 .into(),
             })
         };
-        let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), upstream)
-            .await
-            .unwrap();
+        let response = catalog_response(
+            local,
+            Some(Extension(LocalCatalogOnly)),
+            &CatalogCache::memory("test"),
+            upstream,
+        )
+        .await
+        .unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1048,15 +1378,20 @@ mod tests {
             models: vec![usable_model(&model())],
         }
         .encode_to_vec();
-        let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), async {
-            panic!("upstream must not be polled, regardless of login or upstream response");
-            #[allow(unreachable_code)]
-            Ok(proxy::BufferedResponse {
-                status: StatusCode::OK,
-                headers: Default::default(),
-                body: Bytes::new(),
-            })
-        })
+        let response = catalog_response(
+            local,
+            Some(Extension(LocalCatalogOnly)),
+            &CatalogCache::memory("test"),
+            async {
+                panic!("upstream must not be polled, regardless of login or upstream response");
+                #[allow(unreachable_code)]
+                Ok(proxy::BufferedResponse {
+                    status: StatusCode::OK,
+                    headers: Default::default(),
+                    body: Bytes::new(),
+                })
+            },
+        )
         .await
         .unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1076,7 +1411,7 @@ mod tests {
             ..Default::default()
         }
         .encode_to_vec();
-        let response = catalog_response(local, None, async {
+        let response = catalog_response(local, None, &CatalogCache::memory("test"), async {
             Ok(proxy::BufferedResponse {
                 status: StatusCode::OK,
                 headers: Default::default(),
@@ -1105,15 +1440,15 @@ mod tests {
 
     #[tokio::test]
     async fn merge_failure_falls_back_to_the_local_catalogue() {
-        // flags != 0 marks a compressed/terminal frame that cannot be merged.
-        // Degrading to the local catalogue keeps the picker usable.
+        // flags=1 标记压缩帧，但空载荷不是合法 gzip：解压失败后降级本地目录，
+        // 保持模型选择器可用（没有缓存时）。
         let local = AvailableModelsAddition {
             model_names: vec!["local".into()],
             models: vec![],
             ..Default::default()
         }
         .encode_to_vec();
-        let response = catalog_response(local, None, async {
+        let response = catalog_response(local, None, &CatalogCache::memory("test"), async {
             Ok(proxy::BufferedResponse {
                 status: StatusCode::OK,
                 headers: Default::default(),
@@ -1133,5 +1468,197 @@ mod tests {
                 .model_names,
             vec!["local"]
         );
+    }
+
+    fn available_local_catalogue() -> Vec<u8> {
+        AvailableModelsAddition {
+            model_names: vec!["local".into()],
+            models: vec![],
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn available_official_catalogue() -> Vec<u8> {
+        AvailableModelsAddition {
+            model_names: vec!["official".into()],
+            models: vec![],
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn buffered(body: impl Into<Bytes>, status: StatusCode) -> proxy::BufferedResponse {
+        proxy::BufferedResponse {
+            status,
+            headers: Default::default(),
+            body: body.into(),
+        }
+    }
+
+    async fn merged_model_names(response: Response<Body>) -> Vec<String> {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let (_, payload) = unary_payload(&body).unwrap();
+        AvailableModelsAddition::decode(payload)
+            .unwrap()
+            .model_names
+    }
+
+    #[tokio::test]
+    async fn official_catalogue_cache_survives_upstream_failure() {
+        let cache = CatalogCache::memory("available");
+        let local = available_local_catalogue();
+        let official = Bytes::from(available_official_catalogue());
+        let first = catalog_response(local.clone(), None, &cache, async {
+            Ok(buffered(official.clone(), StatusCode::OK))
+        })
+        .await
+        .unwrap();
+        assert_eq!(merged_model_names(first).await, vec!["official", "local"]);
+
+        // 网络失败不能返回纯本地目录：客户端会把缺失的官方模型从禁用列表
+        // 中永久删除，并把选中的官方模型回退为 Auto（issue #40）。
+        let offline = catalog_response(local.clone(), None, &cache, async {
+            Err::<proxy::BufferedResponse, _>(Error::Protocol("upstream reset".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(offline.status(), StatusCode::OK);
+        assert_eq!(merged_model_names(offline).await, vec!["official", "local"]);
+
+        for status in [StatusCode::BAD_GATEWAY, StatusCode::TOO_MANY_REQUESTS] {
+            let response = catalog_response(local.clone(), None, &cache, async {
+                Ok(buffered(Bytes::new(), status))
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                merged_model_names(response).await,
+                vec!["official", "local"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_rejection_does_not_reuse_cached_official_catalogue() {
+        let cache = CatalogCache::memory("available");
+        let local = available_local_catalogue();
+        let official = Bytes::from(available_official_catalogue());
+        catalog_response(local.clone(), None, &cache, async {
+            Ok(buffered(official, StatusCode::OK))
+        })
+        .await
+        .unwrap();
+
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let response = catalog_response(local.clone(), None, &cache, async {
+                Ok(buffered(Bytes::new(), status))
+            })
+            .await
+            .unwrap();
+            assert_eq!(merged_model_names(response).await, vec!["local"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn official_catalogue_cache_survives_engine_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = available_local_catalogue();
+        let official = Bytes::from(available_official_catalogue());
+        {
+            let cache = CatalogCache::with_dir("available", directory.path());
+            catalog_response(local.clone(), None, &cache, async {
+                Ok(buffered(official, StatusCode::OK))
+            })
+            .await
+            .unwrap();
+        }
+        let restarted = CatalogCache::with_dir("available", directory.path());
+        let response = catalog_response(local, None, &restarted, async {
+            Err::<proxy::BufferedResponse, _>(Error::Protocol("upstream reset".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            merged_model_names(response).await,
+            vec!["official", "local"]
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_official_catalogue_cache_is_ignored() {
+        let directory = tempfile::tempdir().unwrap();
+        let expired = encode_cached_catalogue(&CachedCatalogue {
+            framed: false,
+            content_type: None,
+            saved_at_ms: now_ms() - CATALOG_CACHE_TTL.as_millis() as u64 - 1,
+            payload: Bytes::from(available_official_catalogue()),
+        });
+        std::fs::write(directory.path().join("available.bin"), expired).unwrap();
+        let cache = CatalogCache::with_dir("available", directory.path());
+        let response = catalog_response(available_local_catalogue(), None, &cache, async {
+            Err::<proxy::BufferedResponse, _>(Error::Protocol("upstream reset".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(merged_model_names(response).await, vec!["local"]);
+    }
+
+    #[tokio::test]
+    async fn compressed_catalogue_frame_is_decompressed_and_cached() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let cache = CatalogCache::memory("available");
+        let local = available_local_catalogue();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&available_official_catalogue()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut body = Vec::with_capacity(5 + compressed.len());
+        body.push(1);
+        body.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        body.extend_from_slice(&compressed);
+
+        let response = catalog_response(local.clone(), None, &cache, async {
+            Ok(buffered(Bytes::from(body), StatusCode::OK))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            merged_model_names(response).await,
+            vec!["official", "local"]
+        );
+
+        let response = catalog_response(local, None, &cache, async {
+            Err::<proxy::BufferedResponse, _>(Error::Protocol("upstream reset".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            merged_model_names(response).await,
+            vec!["official", "local"]
+        );
+    }
+
+    #[test]
+    fn catalogue_cache_entry_roundtrip_and_malformed_rejection() {
+        let entry = CachedCatalogue {
+            framed: true,
+            content_type: Some("application/grpc".into()),
+            saved_at_ms: 123,
+            payload: Bytes::from_static(b"payload"),
+        };
+        let encoded = encode_cached_catalogue(&entry);
+        let decoded = decode_cached_catalogue(&encoded).unwrap();
+        assert!(decoded.framed);
+        assert_eq!(decoded.content_type.as_deref(), Some("application/grpc"));
+        assert_eq!(decoded.saved_at_ms, 123);
+        assert_eq!(decoded.payload, entry.payload);
+        assert!(decode_cached_catalogue(&encoded[..16]).is_none());
+        let mut corrupted = encoded.clone();
+        corrupted[5] = 2;
+        assert!(decode_cached_catalogue(&corrupted).is_none());
     }
 }

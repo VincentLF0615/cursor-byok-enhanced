@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.42 — 2026-12-19
+
+- **修复（issue #40：官方与 Magpie 模型共存时，目录回退导致模型偏好丢失、选择器回到 Auto）**：官方共存模式下 `AvailableModels` / `GetUsableModels` 在官方上游失败、返回非 2xx 或合并失败时会回退「只有本地 Magpie 模型」的 200 目录。Cursor/Grok Build 客户端会把该响应当作完整目录：不在目录中的 `aiSettings.modelOverrideDisabled` 条目会被永久过滤删除（关闭过的官方模型再次出现），上次选中的官方模型不在目录时读取会回退 `default`（Auto）。
+- **修复方式（`server/src/cursor/services/model_catalog.rs`）**：为两个目录接口分别缓存最近一次成功的官方 payload（内存 + `<data>/model-catalog/<endpoint>.bin` 持久化，30 天 TTL，记录帧格式与 `Content-Type`）：
+  - 上游网络错误、合并/解帧失败、5xx / 429 / 408 时，用缓存官方目录 + 当前本地目录重新合并返回；没有缓存时保持原来的纯本地回退；引擎重启后从磁盘恢复缓存；
+  - 401/403 等鉴权 / 客户端错误仍回退纯本地目录，不向未登录或无权限用户展示缓存的订阅模型；
+  - `unary_payload()` 支持 gzip 压缩帧（flags=1）解压后合并，解压失败按合并失败处理；
+  - 日志区分 `using cached official catalog` 与 `using local catalog`，便于按 `Cursor catalog` 关键字排查。
+- **测试**：新增上游失败复用缓存、5xx/429 复用缓存、401/403 不泄露缓存、引擎重启后磁盘缓存、过期缓存忽略、gzip 压缩帧合并、缓存编码往返/损坏拒绝用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全部通过。
+- 版本号升至 0.2.42。
+
 ## 0.2.41 — 2026-12-19
 
 - **修复（issue #38：引擎重启或旧会话重连后 RunSSE/RunPoll 永久悬挂）**：`TransportRegistry::wait_route()` 等不到 BidiAppend/Run 注册路由时会无限等待。引擎的路由表（`local` / `upstream`）只在进程内存中：引擎重启（控制台改设置、升级、崩溃自愈）或旧 transport 结束后，客户端若对旧 `request_id` 续接 `RunSSE`/`RunPoll` 而不重发 `BidiAppend`，请求连响应头都不返回，界面停在「Planning next moves」直到手动 Stop，而新窗口/新分支因发出新的 append 建立路由仍正常。

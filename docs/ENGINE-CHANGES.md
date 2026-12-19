@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.41**，对应插件 `0.2.92`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.42**，对应插件 `0.2.93`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -131,6 +131,21 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 **测试**：`server/tests/protocol_modes.rs` 新增两个未知 `request_id` 超时用例（`RunSSE` 与 `RunPoll` 均返回 `not_found` 结束帧）。
 
+### 1.11 官方目录回退缓存（issue #40）
+
+**现象**：官方与 Magpie 模型共存时，启动桥接后模型选择器回到 Auto；在 Grok Build 中手动关闭的官方模型（如 GPT-5.6 Sol）再次出现；客户端本地存储里该模型 `defaultOn = true`、`aiSettings.modelOverrideDisabled` 为空。
+
+**机制**（`server/src/cursor/services/model_catalog.rs`）：
+
+- 客户端每次收到 `AvailableModels` 响应都会把 `modelOverrideDisabled` 过滤为「当前目录中存在的 name」，缺失的官方模型禁用记录会被永久删除；读取选中模型时若其 name 不在当前目录，回退 `default`（Auto）。
+- 官方共存模式下，官方上游失败、返回非 2xx 或合并失败时，`catalog_response()` 原来返回「只有本地 Magpie 模型」的 200 目录——这是一份完整目录，触发上述客户端清理逻辑。
+- 现在 `AvailableModels` / `GetUsableModels` 分别缓存最近一次成功的官方目录 payload（内存 + `<data>/model-catalog/<endpoint>.bin`，30 天 TTL，记录帧格式与 `Content-Type`）：
+  - 上游网络错误、合并/解帧失败、5xx / 429 / 408 时用缓存的官方目录 + 当前本地目录重新合并，日志 `using cached official catalog`；无缓存时保持纯本地回退（`using local catalog`）；
+  - 401 / 403 等鉴权或客户端错误仍回退纯本地目录，不向未登录或无权限用户展示缓存的订阅模型；
+  - 引擎重启后首次使用会从磁盘恢复缓存；`unary_payload()` 支持 gzip 压缩帧（flags=1）解压后合并，解压失败按合并失败处理。
+
+**测试**：`model_catalog` 新增上游失败/5xx/429 复用缓存、401/403 不泄露缓存、引擎重启后磁盘缓存、过期缓存忽略、gzip 压缩帧合并、缓存编码往返与损坏拒绝用例。
+
 ## 2. 无头入口与生命周期
 
 ### 2.1 `cursor-magpie-bridge`
@@ -139,7 +154,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.41
+  --version          → 输出 0.2.42
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -159,7 +174,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.41`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.42`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -228,9 +243,9 @@ Cursor 客户端称该哈希为 `djb2`，但实际算法是 `hash * 31 + charCod
 - 不再注入 `display_configuration`，Auto 视图随官方响应恢复；
 - 官方模型请求因 `model_hash` 查表未命中而原样转发上游；Magpie 模型仍走本地 provider。
 
-### 3.5 合并失败降级
+### 3.5 合并失败与上游失败降级
 
-`catalog_response()` 在合并失败（压缩帧、无法解析的上游报文等）时回退本地目录并记录警告，而不是把 500 抛给客户端导致模型菜单整体不可用。上游不可达时同样降级。
+`catalog_response()` 在合并/解帧失败、上游网络错误、5xx / 429 / 408 时，优先用最近一次成功的官方目录缓存与当前本地目录重新合并（日志 `using cached official catalog`）；没有缓存时回退本地目录（`using local catalog`），而不是把 500 抛给客户端导致模型菜单整体不可用。401 / 403 等鉴权或客户端错误不读取缓存，始终保持纯本地回退。缓存落盘于 `<data>/model-catalog/<endpoint>.bin`，30 天过期，引擎重启后仍可兜底。细节见 1.11。
 
 ### 3.6 短名只动渲染层
 
@@ -417,7 +432,7 @@ is_background =
 | `api/cursor` | 后台完成结构与 header 兼容路径（由 integration tests 覆盖） |
 | `bin/cursor-magpie-bridge` | 目录校验、顺序保留与选中模型默认哈希、重复/远程拒绝、原子替换保留旧目录、内存库 schema |
 | `services/analytics` | djb2 与 6 个 gate 的哈希值、`nal_websocket_client` 双键关闭 |
-| `services/model_catalog` | `LocalCatalogOnly` 不轮询上游、显示配置 wire 字段、合并降级 |
+| `services/model_catalog` | `LocalCatalogOnly` 不轮询上游、显示配置 wire 字段、合并降级、官方目录缓存（上游失败/5xx/429 复用、401/403 不读缓存、重启恢复、TTL、gzip 压缩帧） |
 | `compile/context` | 紧凑渲染省略 schema、阈值边界、367 工具场景 |
 | `compile/insert_messages` | 子代理 id 恢复、缺失拒绝、只有 TaskFinished 占用去重 |
 | `conversation` | 完成通知重试不产生第二次模型请求、活跃流合并、重复完成结束自己的流 |
