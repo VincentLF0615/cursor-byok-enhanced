@@ -1602,6 +1602,294 @@ async fn cancel_subagent_action_aborts_the_target_task_and_keeps_the_parent_runn
     assert_eq!(provider.requests().len(), 2);
 }
 
+#[tokio::test]
+async fn context_injection_retargets_to_the_current_run_of_the_same_conversation() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(text_response("earlier reply"));
+    provider.push_pending();
+    provider.push(text_response("continued after retarget"));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store,
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    run_to_end(
+        &registry,
+        "earlier-request",
+        client_run_for_model("earlier-request", "retarget-conversation", "test-model"),
+    )
+    .await;
+    assert_eq!(provider.requests().len(), 1);
+
+    let handle = registry.get_or_create("active-request").await.unwrap();
+    let mut output = handle.subscribe();
+    let mut active = client_run_for_model("active-request", "retarget-conversation", "test-model");
+    if let Some(pb::agent_client_message::Message::RunRequest(request)) = active.message.as_mut() {
+        if let Some(pb::conversation_action::Action::UserMessageAction(action)) = request
+            .action
+            .as_mut()
+            .and_then(|action| action.action.as_mut())
+        {
+            let user = action.user_message.as_mut().unwrap();
+            user.message_id = "active-user".into();
+            user.text = "active prompt".into();
+        }
+    }
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(active),
+        })
+        .await
+        .unwrap();
+
+    let mut append_seqno = 1i64;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while provider.requests().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "active run did not reach the provider"
+        );
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(std::time::Duration::from_millis(20), output.recv()).await
+        {
+            acknowledge_kv(&handle, &mut append_seqno, &frame).await;
+        }
+    }
+
+    handle
+        .command(TransportCommand::Append {
+            seqno: append_seqno,
+            message: Box::new(runtime_injection_for(
+                "retarget-injection",
+                "earlier-request",
+            )),
+        })
+        .await
+        .unwrap();
+    append_seqno += 1;
+
+    let mut protocol_events = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), output.recv())
+            .await
+            .unwrap()
+            .expect("RunSSE closed before successful EndStream");
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            assert_eq!(payload.as_ref(), b"{}");
+            break;
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        if let Some(pb::agent_server_message::Message::InteractionUpdate(update)) = server.message {
+            match update.message {
+                Some(pb::interaction_update::Message::ContextInjectionState(update)) => {
+                    assert_eq!(update.injection_id, "retarget-injection");
+                    match update.state.and_then(|state| state.state) {
+                        Some(pb::context_injection_state::State::Queued(_)) => {
+                            protocol_events.push("queued")
+                        }
+                        Some(pb::context_injection_state::State::Delivered(_)) => {
+                            protocol_events.push("delivered")
+                        }
+                        Some(pb::context_injection_state::State::Rejected(rejected)) => {
+                            panic!("unexpected rejection: {}", rejected.reason)
+                        }
+                        _ => {}
+                    }
+                }
+                Some(pb::interaction_update::Message::UserMessageAppended(update)) => {
+                    let user = update.user_message.expect("appended user message");
+                    assert_eq!(user.message_id, "injected-user");
+                    protocol_events.push("appended");
+                }
+                Some(pb::interaction_update::Message::TextDelta(update))
+                    if update.text.contains("continued after retarget") =>
+                {
+                    protocol_events.push("continued");
+                }
+                _ => {}
+            }
+        }
+        acknowledge_kv(&handle, &mut append_seqno, &frame).await;
+    }
+
+    assert_eq!(
+        protocol_events,
+        ["queued", "delivered", "appended", "continued"]
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(serde_json::to_string(&requests[2].history)
+        .unwrap()
+        .contains("injected follow-up"));
+}
+
+#[tokio::test]
+async fn context_injection_on_non_owner_transport_is_forwarded_and_echoed() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_pending();
+    provider.push(text_response("continued after forwarded injection"));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store,
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let owner = registry.get_or_create("owner-request").await.unwrap();
+    let mut owner_output = owner.subscribe();
+    owner
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(client_run_for_model(
+                "owner-request",
+                "forward-conversation",
+                "test-model",
+            )),
+        })
+        .await
+        .unwrap();
+    let mut owner_seqno = 1i64;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while provider.requests().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "owner run did not reach the provider"
+        );
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(std::time::Duration::from_millis(20), owner_output.recv()).await
+        {
+            acknowledge_kv(&owner, &mut owner_seqno, &frame).await;
+        }
+    }
+
+    let origin = registry.get_or_create("origin-request").await.unwrap();
+    let mut origin_output = origin.subscribe();
+    let origin_events = tokio::spawn(async move {
+        let mut events = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while events.len() < 3 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(frame)) = tokio::time::timeout(remaining, origin_output.recv()).await
+            else {
+                break;
+            };
+            let (_, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+            let server = pb::AgentServerMessage::decode(payload).unwrap();
+            if let Some(pb::agent_server_message::Message::InteractionUpdate(update)) =
+                server.message
+            {
+                match update.message {
+                    Some(pb::interaction_update::Message::ContextInjectionState(update)) => {
+                        assert_eq!(update.injection_id, "forwarded-injection");
+                        match update.state.and_then(|state| state.state) {
+                            Some(pb::context_injection_state::State::Queued(_)) => {
+                                events.push("queued")
+                            }
+                            Some(pb::context_injection_state::State::Delivered(_)) => {
+                                events.push("delivered")
+                            }
+                            Some(pb::context_injection_state::State::Rejected(rejected)) => {
+                                panic!("unexpected rejection: {}", rejected.reason)
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(pb::interaction_update::Message::UserMessageAppended(update)) => {
+                        let user = update.user_message.expect("appended user message");
+                        assert_eq!(user.message_id, "injected-user");
+                        events.push("appended");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        events
+    });
+    origin
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(runtime_injection_for(
+                "forwarded-injection",
+                "owner-request",
+            )),
+        })
+        .await
+        .unwrap();
+
+    let mut owner_events = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), owner_output.recv())
+            .await
+            .unwrap()
+            .expect("RunSSE closed before successful EndStream");
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            assert_eq!(payload.as_ref(), b"{}");
+            break;
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        if let Some(pb::agent_server_message::Message::InteractionUpdate(update)) = server.message {
+            match update.message {
+                Some(pb::interaction_update::Message::ContextInjectionState(update)) => {
+                    assert_eq!(update.injection_id, "forwarded-injection");
+                    match update.state.and_then(|state| state.state) {
+                        Some(pb::context_injection_state::State::Queued(_)) => {
+                            owner_events.push("queued")
+                        }
+                        Some(pb::context_injection_state::State::Delivered(_)) => {
+                            owner_events.push("delivered")
+                        }
+                        Some(pb::context_injection_state::State::Rejected(rejected)) => {
+                            panic!("unexpected rejection: {}", rejected.reason)
+                        }
+                        _ => {}
+                    }
+                }
+                Some(pb::interaction_update::Message::UserMessageAppended(update)) => {
+                    let user = update.user_message.expect("appended user message");
+                    assert_eq!(user.message_id, "injected-user");
+                    owner_events.push("appended");
+                }
+                Some(pb::interaction_update::Message::TextDelta(update))
+                    if update.text.contains("continued after forwarded injection") =>
+                {
+                    owner_events.push("continued");
+                }
+                _ => {}
+            }
+        }
+        acknowledge_kv(&owner, &mut owner_seqno, &frame).await;
+    }
+
+    assert_eq!(
+        origin_events.await.unwrap(),
+        ["queued", "delivered", "appended"]
+    );
+    assert_eq!(
+        owner_events,
+        ["queued", "delivered", "appended", "continued"]
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(serde_json::to_string(&requests[1].history)
+        .unwrap()
+        .contains("injected follow-up"));
+}
+
 fn client_run() -> pb::AgentClientMessage {
     client_run_for("cancel-request", "cancel-conversation")
 }

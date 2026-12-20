@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.44**，对应插件 `0.2.97`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.45**，对应插件 `0.2.98`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -11,10 +11,10 @@
 | 领域 | 改动 | 主要文件 |
 |---|---|---|
 | 上行协议 | `data_binary` / hex 双编码；容忍 3.27 tag 7；模型无关 append 路由到本地 | `api/cursor/bidi.rs`、`api/cursor/handlers.rs`、`protocols/cursor/agent_v1.proto` |
-| 请求协议 | HTTP/1.0 `RunPoll`、HTTP/2 `AgentService/Run` 双向流、Agent Review bidi/poll、GetServerConfig 随协议选择放开、hudsucker 保留上游 h2 | `api/cursor/run_poll.rs`、`local_app/agent_stream.rs`、`api/cursor/bugbot.rs`、`cursor/services/server_config.rs`、`vendor/hudsucker` |
+| 请求协议 | HTTP/1.0 `RunPoll`、HTTP/2 `AgentService/Run` 双向流（transport 级单调 seqno、无模型首帧有界等待）、Agent Review bidi/poll、GetServerConfig 随协议选择放开、hudsucker 保留上游 h2 | `api/cursor/run_poll.rs`、`local_app/agent_stream.rs`、`api/cursor/bugbot.rs`、`cursor/services/server_config.rs`、`vendor/hudsucker` |
 | 无头入口 | 新增 `cursor-magpie-bridge` 二进制、目录热更新、CA 初始化、生命周期 | `bin/cursor-magpie-bridge.rs`、`config.rs`、`local_app/mod.rs` |
 | Statsig / 目录 | 后台任务 gate、agent host gate、djb2 十进制、`LocalCatalogOnly`、Auto 隐藏、合并降级 | `cursor/services/analytics.rs`、`cursor/services/model_catalog.rs` |
-| 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
+| 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、跨 transport 转发与上下文注入重定向、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
 | MCP 大目录 | 子代理超过 8,000 tokens 时紧凑渲染；投影只保留最新 request-context | `cursor/compile/context.rs`、`model/projection.rs`、`run/engine.rs` |
 | 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边 | `store/models.rs`、`store/sqlite.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
 | Linux | 用户级证书信任判定；vendored OpenSSL | `local_app/ca/mod.rs`、`server/Cargo.toml`、`Cargo.lock` |
@@ -162,6 +162,16 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 **测试**：`model_catalog` 新增上游失败/5xx/429 复用缓存、401/403 不泄露缓存、引擎重启后磁盘缓存、过期缓存忽略、gzip 压缩帧合并、缓存编码往返与损坏拒绝用例。
 
+### 1.12 HTTP/2 多流路由与无模型首帧（issue #45）
+
+**现象**：后台完成通知与前台续聊并发时，客户端在 HTTP/2 模式下对同 `request_id` 打开第二条 Run 流或发送无模型首帧（排队 Action），前台续聊长时间无输出、工具卡缺失，桥接日志没有新 Run / 新 user 记录。
+
+**机制**（`server/src/local_app/agent_stream.rs`、`api/cursor/bidi.rs`、`cursor/transport/{handle,inbox,registry}.rs`）：
+
+- HTTP/2 每个 HTTP 请求的帧序号此前从 0 重新开始；同 `x-request-id` 复用且旧 transport 仍打开时，新流帧被 `OrderedInbox` 当作过期序号静默丢弃。现在 HTTP/2 帧使用 transport 级单调序号（`AUTO_SEQNO` → `TransportHandle::allocate_append_seqno`），`OrderedInbox::push` 返回 `Stale` / `Duplicate` 丢弃原因，runtime 记录 warn。
+- 无模型首帧的 HTTP/2 bidi 流此前在 peek 循环等待模型直到请求体结束（永不返回响应头、无日志）。现在首个无模型帧后最多等待 `model_peek_timeout`（默认 500ms，`TransportRegistry::set_model_peek_timeout` 可调），超时按本地路由并返回响应；仍按首帧模型决定官方上游 / 本地。
+- `agent_stream` 接收 RunRequest / ConversationAction 时记录 `message_type / action / conversation_id / injection_id / expected_run_id / user_message_id`，与 HTTP/1.1 `bidi append received` 对齐。
+
 ## 2. 无头入口与生命周期
 
 ### 2.1 `cursor-magpie-bridge`
@@ -170,7 +180,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.44
+  --version          → 输出 0.2.45
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -190,7 +200,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.44`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.45`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -342,6 +352,20 @@ is_background =
 ### 4.9 回合结束与空闲窗口
 
 父回合在后台子代理仍运行时也正常结束，不再为了等待服务端推送而长时间挂起。`CONTINUATION_IDLE_TIMEOUT` 为 2 秒：回合结束后 transport 很快释放，避免输入框长期停留在运行态；完成通知由客户端在新 transport 上派发（主路径），服务端唤醒仅在 parent transport 仍存活时兜底。
+
+### 4.10 后台完成与前台续聊并发（issue #45）
+
+**现象**：后台任务结束前后用户发出新指令并又发「继续」，前台显示两条用户消息与 `Taking longer than expected…`，无新工具卡；桥接持续执行后台完成触发的 Run 与工具轮，但没有新 user 记录 / 新 Run。
+
+**机制**：
+
+- `handlers.rs` 无 parent headers 的后台完成改记 info（`client-dispatched background completion has no parent headers; running on its own transport`），不再输出误导性的 `rejecting ...` WARN；真正不完整 parent headers 仍 WARN 拒绝。
+- `ConversationRegistry::ActiveRun` 记录拥有者 `TransportHandle`，`activate()` 取消旧 Run 时记录 previous run/request；保留 request id / run id → conversation 别名（容量 1024），旧 transport 关闭后仍能归属同会话。
+- 非 owning transport 上的 ConversationAction 通过 `TransportCommand::ForwardAction` 转发给活跃 transport（`UserMessageAction` / `BackgroundTaskCompletionAction` / `InjectContextAction` / `CancelAction` / `CancelSubagentAction`），不再因本地没有 generation 被静默忽略。
+- 同 conversation 的 `InjectContextAction` 若 `expected_run_id` 指向旧 run，重定向到当前活跃 request_id（`retargeting context injection to active conversation run`）；不同 conversation 或未知 run 仍拒绝并记录 `context injection rejected`。
+- `RuntimeAction` 携带来源 transport；注入/用户消息按 `injection_id` / `message_id` 去重，`context_injection_queued / delivered / rejected` 与 `user_message_appended` 事件同时回发来源流与拥有者流；重复用户消息记录 `duplicate user message action ignored`。
+
+**测试**：新增 `inbox` 单测（Stale/Duplicate）、`agent_stream` 无模型首帧与同 request_id 第二流用例、`interrupt` 的 InjectContext 同 conversation 重定向与非 owner transport 转发/状态回显集成用例。
 
 ---
 

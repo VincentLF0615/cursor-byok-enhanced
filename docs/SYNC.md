@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.44`，发布标签 `engine-0.2.44`
+- 当前引擎版本：`0.2.45`，发布标签 `engine-0.2.45`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.44 -m "cursor-byok-enhanced engine 0.2.44"
+git tag -a engine-0.2.45 -m "cursor-byok-enhanced engine 0.2.45"
 git push origin main
-git push origin engine-0.2.44
+git push origin engine-0.2.45
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.44
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.44 --depth 1 \
+git clone --branch engine-0.2.45 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.45` | `0.2.98` | 后台完成与前台续聊并发加固：HTTP/2 transport 级单调 seqno 与无模型首帧有界等待；跨 transport ConversationAction 转发、InjectContext 同 conversation 重定向与去重、状态事件回发来源流；后台完成无 parent headers 日志澄清（issue #45） |
 | `0.2.44` | `0.2.97` | 恢复重放 pending 工具调用时复用原审批决定（不重复分类/二次超时）；审批下发与恢复重放日志；实验开关 `plainApprovalOnFailure`（分类失败时按普通手动审批下发，不带 smart_mode_approval，issue #44） |
 | `0.2.43` | `0.2.96` | Auto-Review 分类器容错：官方/Magpie 超时可配置（默认 15 秒，5–120 秒）、瞬时失败重试一次、显式启用的备用 Magpie 审核（仅无结论失败触发，保留官方明确结论）、失败类型细分与审批原因/日志显示来源与耗时（issue #44） |
 | `0.2.42` | `0.2.93` | 官方共存模式目录回退缓存：`AvailableModels`/`GetUsableModels` 缓存最近一次成功的官方目录（内存 + 磁盘，30 天 TTL），上游失败/5xx/429 时合并缓存而非返回纯本地目录，避免客户端清空 `modelOverrideDisabled` 与选中项回退 Auto；401/403 不读缓存；支持 gzip 压缩帧（issue #40） |

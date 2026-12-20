@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.45 — 2026-12-20
+
+- **修复（issue #45：后台完成通知触发独立运行后，前台续聊长时间无输出、工具卡缺失）**：
+  - **分析**：`rejecting bidi append with incomplete parent headers` 是 0.2.57 / 引擎 0.2.21 起对无 parent headers 的客户端派发 `background_task_completion` 的预期回退（当普通 root Run 执行）；任何真正到达引擎的前台 Run / 新 generation 都会通过 `ConversationRegistry::activate` 与 `store::claim_run` 抢占后台 Run。后台 Run 持续执行工具而前台消息未产生新 user 记录，说明消息未成为 Run 或被静默丢弃。高风险路径包括：`InjectContextAction` 的 `expected_run_id` 不匹配时直接 Rejected 不落库、跨 transport ConversationAction 只查本地 generation、HTTP/2 同 `x-request-id` 第二流 per-stream seqno 从 0 重置被 `OrderedInbox` 静默丢弃、无模型首帧的 HTTP/2 流在 peek 循环无限等待。
+  - **HTTP/2 路由加固**：新增 transport 级单调 seqno（`bidi::AUTO_SEQNO` + `TransportHandle::allocate_append_seqno`），同 request_id 的新流不会再被按旧序号丢弃；`OrderedInbox` 返回 Stale / Duplicate 并由 runtime 记录 warn。`agent_stream.rs` 对无模型首帧增加有界等待（默认 500ms，`TransportRegistry::set_model_peek_timeout` 可调），超时按本地路由并返回响应，不再挂起；RunRequest / ConversationAction 日志补齐 action、conversation_id、injection_id、expected_run_id 与 user_message_id。
+  - **跨 transport 排队与 ownership**：`ActiveRun` 记录拥有者 transport，`ConversationRegistry` 保留 request / run id → conversation 别名（容量 1024）；新增 `TransportCommand::ForwardAction`，非 owning transport 上的 `UserMessageAction` / `BackgroundTaskCompletionAction` / `InjectContextAction` / `CancelAction` / `CancelSubagentAction` 转发给同 conversation 的活跃 transport。
+  - **InjectContext 重定向与去重**：同 conversation 的 `expected_run_id` 指向旧 run 时重定向到当前活跃 request_id 并接收；不同 conversation 或未知 run 仍拒绝。注入与用户消息按 `injection_id` / `message_id` 去重，`queued / delivered / rejected / user_message_appended` 状态事件同时回发来源流与拥有者流。
+  - **日志**：客户端派发后台完成无 parent headers 时改为 info（明确作为独立 transport Run 执行），不再输出误导性的 `rejecting ...` WARN；`activate` 取消旧 Run、上下文注入 forward / retarget / deliver / reject、重复用户消息、HTTP/2 action 接收与乱序丢弃补日志。
+  - **测试**：新增 inbox stale/duplicate 丢弃单测、HTTP/2 无模型首帧与同 request_id 第二流用例、InjectContext 同 conversation 重定向与非 owner transport 转发/状态回显集成用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server --lib`（263 通过）、`interrupt`（19 通过）、`conversation_delivery`（4 通过）及 `agent_stream`（4 通过）全部通过；全量 `--no-fail-fast` 仅本机 Windows 工作区 CRLF prompt 模板导致的既有 `prefix_stability` 断言失败，与本次改动无关。
+- 版本号升至 0.2.45。
+
 ## 0.2.44 — 2026-12-20
 
 - **改进（issue #44 补充反馈：会话恢复时重复分类/再次超时，审批请求缺少下发与恢复日志）**：

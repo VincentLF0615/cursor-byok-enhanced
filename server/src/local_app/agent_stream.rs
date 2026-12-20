@@ -63,7 +63,10 @@ pub async fn handle(
     let mut messages: Vec<Bytes> = Vec::new();
     let mut seen_model: Option<String> = None;
     let mut input_done = false;
-    while seen_model.is_none() && !input_done {
+    let mut model_less = false;
+    let peek_timeout = registry.model_peek_timeout();
+    let mut peek_deadline: Option<tokio::time::Instant> = None;
+    while seen_model.is_none() && !input_done && !model_less {
         while let Some((flags, payload)) = connect::take_frame(&mut pending) {
             if flags & END_STREAM_FLAG != 0 {
                 input_done = true;
@@ -85,10 +88,27 @@ pub async fn handle(
             }
             messages.push(payload);
         }
-        if seen_model.is_some() || input_done {
+        if seen_model.is_some() || input_done || model_less {
             break;
         }
-        match body.frame().await {
+        if peek_deadline.is_none() && !messages.is_empty() {
+            peek_deadline = Some(tokio::time::Instant::now() + peek_timeout);
+        }
+        let frame = if let Some(deadline) = peek_deadline {
+            match tokio::time::timeout_at(deadline, body.frame()).await {
+                Ok(frame) => frame,
+                Err(_) => {
+                    // A bidi stream whose first frames carry no model (for
+                    // example a ConversationAction follow-up) used to wait
+                    // here forever: no transport, no response headers, no log.
+                    model_less = true;
+                    break;
+                }
+            }
+        } else {
+            body.frame().await
+        };
+        match frame {
             Some(Ok(frame)) => {
                 if let Some(data) = frame.data_ref() {
                     prefix.extend_from_slice(data);
@@ -135,19 +155,20 @@ pub async fn handle(
     } else {
         tracing::info!(
             request_id,
+            model_less,
+            frames = messages.len(),
+            peek_timeout_ms = peek_timeout.as_millis() as u64,
             "routing model-less HTTP/2 Cursor Run to BYOK provider"
         );
     }
     let trace = registry.trace(&request_id);
     trace.resume();
-    let mut seqno = 0i64;
     let mut keep_reading = true;
     for payload in messages {
         if !keep_reading {
             break;
         }
-        keep_reading = feed_local(&registry, &headers, &request_id, seqno, payload, &trace).await;
-        seqno += 1;
+        keep_reading = feed_local(&registry, &headers, &request_id, payload, &trace).await;
     }
     if keep_reading {
         let registry_task = registry.clone();
@@ -157,7 +178,6 @@ pub async fn handle(
         tokio::spawn(async move {
             let mut body = body;
             let mut pending = pending;
-            let mut seqno = seqno;
             loop {
                 while let Some((flags, payload)) = connect::take_frame(&mut pending) {
                     if flags & END_STREAM_FLAG != 0 {
@@ -183,7 +203,6 @@ pub async fn handle(
                         &registry_task,
                         &headers_task,
                         &request_id_task,
-                        seqno,
                         payload,
                         &trace,
                     )
@@ -191,7 +210,6 @@ pub async fn handle(
                     {
                         return;
                     }
-                    seqno += 1;
                 }
                 match body.frame().await {
                     Some(Ok(frame)) => {
@@ -248,7 +266,6 @@ async fn feed_local(
     registry: &TransportRegistry,
     headers: &HeaderMap,
     request_id: &str,
-    seqno: i64,
     payload: Bytes,
     trace: &CursorTraceRecorder,
 ) -> bool {
@@ -258,7 +275,6 @@ async fn feed_local(
             tracing::warn!(
                 %error,
                 %request_id,
-                seqno,
                 "agent run stream frame did not decode as AgentClientMessage"
             );
             return true;
@@ -266,7 +282,7 @@ async fn feed_local(
     };
     let decoded = DecodedAppend {
         request_id: request_id.to_string(),
-        seqno,
+        seqno: bidi::AUTO_SEQNO,
         message,
     };
     if let Some(model_id) = decoded.model_id() {
@@ -275,10 +291,41 @@ async fn feed_local(
         trace.resume();
     }
     let metadata = decoded.trace_metadata();
+    let message_type = metadata
+        .get("message_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    if matches!(message_type, "run_request" | "conversation_action") {
+        tracing::info!(
+            %request_id,
+            message_type,
+            action = metadata
+                .get("action_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none"),
+            conversation_id = metadata
+                .get("conversation_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            injection_id = metadata
+                .get("injection_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            expected_run_id = metadata
+                .get("expected_run_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            user_message_id = metadata
+                .get("user_message_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            "agent run stream message received"
+        );
+    }
     match route_local_append(registry, headers, decoded, trace, &payload, &metadata).await {
         Ok(_) => true,
         Err(error) => {
-            tracing::warn!(%error, %request_id, seqno, "agent run stream append rejected");
+            tracing::warn!(%error, %request_id, "agent run stream append rejected");
             false
         }
     }
@@ -350,6 +397,10 @@ mod tests {
     use http_body_util::BodyExt;
     use prost::Message;
     use serde_json::json;
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex as StdMutex},
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -375,7 +426,65 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct ScriptedProvider {
+        responses: Arc<StdMutex<VecDeque<Vec<ModelEvent>>>>,
+        requests: Arc<StdMutex<usize>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(responses: Vec<Vec<ModelEvent>>) -> Self {
+            Self {
+                responses: Arc::new(StdMutex::new(responses.into())),
+                requests: Arc::new(StdMutex::new(0)),
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            *self.requests.lock().expect("request count")
+        }
+    }
+
+    impl Provider for ScriptedProvider {
+        fn stream(
+            &self,
+            _invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            *self.requests.lock().expect("request count") += 1;
+            let events = self
+                .responses
+                .lock()
+                .expect("scripted responses")
+                .pop_front()
+                .expect("scripted response");
+            Box::pin(stream::iter(events.into_iter().map(Ok)))
+        }
+    }
+
+    fn stop_events(text: &str) -> Vec<ModelEvent> {
+        vec![
+            ModelEvent::Start {
+                model_call_id: format!("call-{text}"),
+            },
+            ModelEvent::TextStart,
+            ModelEvent::TextDelta(text.into()),
+            ModelEvent::TextEnd,
+            ModelEvent::Done(FinishReason::Stop),
+        ]
+    }
+
     fn run_message(conversation: &str, run: &str, model_id: &str) -> agent::AgentClientMessage {
+        run_message_with(conversation, run, model_id, "h2-user", "hello h2")
+    }
+
+    fn run_message_with(
+        conversation: &str,
+        run: &str,
+        model_id: &str,
+        user_message_id: &str,
+        text: &str,
+    ) -> agent::AgentClientMessage {
         agent::AgentClientMessage {
             message: Some(agent::agent_client_message::Message::RunRequest(
                 agent::AgentRunRequest {
@@ -383,8 +492,8 @@ mod tests {
                         action: Some(agent::conversation_action::Action::UserMessageAction(
                             agent::UserMessageAction {
                                 user_message: Some(agent::UserMessage {
-                                    text: "hello h2".into(),
-                                    message_id: "h2-user".into(),
+                                    text: text.into(),
+                                    message_id: user_message_id.into(),
                                     mode: agent::AgentMode::Agent as i32,
                                     ..Default::default()
                                 }),
@@ -431,6 +540,12 @@ mod tests {
     }
 
     async fn registry_with_model() -> (tempfile::TempDir, TransportRegistry, String) {
+        registry_with_provider(Arc::new(TestProvider)).await
+    }
+
+    async fn registry_with_provider(
+        provider: Arc<dyn Provider>,
+    ) -> (tempfile::TempDir, TransportRegistry, String) {
         let directory = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", directory.path().join("test.db").display());
         let store = Store::connect(&url).await.unwrap();
@@ -460,11 +575,7 @@ mod tests {
                 .as_path(),
         )
         .unwrap();
-        let registry = TransportRegistry::new(
-            store,
-            std::sync::Arc::new(TestProvider),
-            PromptCompiler::new(assets),
-        );
+        let registry = TransportRegistry::new(store, provider, PromptCompiler::new(assets));
         (directory, registry, hash)
     }
 
@@ -481,6 +592,24 @@ mod tests {
         }
         let body = Body::from_stream(stream::iter(vec![Ok::<Bytes, hudsucker::Error>(frame)]));
         (builder.body(body).unwrap(), uri)
+    }
+
+    /// Mimics an open HTTP/2 bidi stream: the request body stays pending after
+    /// the initial frames so the server cannot wait for END_STREAM.
+    fn open_run_request(request_id: &str, frames: Vec<Bytes>, gzip: bool) -> (Request<Body>, Uri) {
+        let uri = Uri::from_static("https://api2.cursor.sh/agent.v1.AgentService/Run");
+        let mut builder = Request::builder()
+            .method("POST")
+            .version(hudsucker::hyper::Version::HTTP_2)
+            .uri(uri.clone())
+            .header("content-type", "application/connect+proto")
+            .header("x-request-id", request_id);
+        if gzip {
+            builder = builder.header("connect-content-encoding", "gzip");
+        }
+        let stream = stream::iter(frames.into_iter().map(Ok::<Bytes, hudsucker::Error>))
+            .chain(stream::pending::<Result<Bytes, hudsucker::Error>>());
+        (builder.body(Body::from_stream(stream)).unwrap(), uri)
     }
 
     #[tokio::test]
@@ -573,5 +702,138 @@ mod tests {
             .expect("collect rebuilt request body")
             .to_bytes();
         assert_eq!(body.as_ref(), raw.as_ref());
+    }
+
+    #[tokio::test]
+    async fn model_less_http2_stream_is_routed_local_within_the_peek_window() {
+        let (_directory, registry, _hash) = registry_with_model().await;
+        registry.set_model_peek_timeout(std::time::Duration::from_millis(30));
+        let action = agent::AgentClientMessage {
+            message: Some(agent::agent_client_message::Message::ConversationAction(
+                agent::ConversationAction {
+                    action: Some(agent::conversation_action::Action::InjectContextAction(
+                        agent::InjectContextAction {
+                            injection_id: "model-less-injection".into(),
+                            expected_run_id: "unknown-run".into(),
+                            payload: Some(agent::inject_context_action::Payload::UserContext(
+                                agent::UserContextInjection {
+                                    user_message: Some(agent::UserMessage {
+                                        text: "queued".into(),
+                                        message_id: "model-less-user".into(),
+                                        ..Default::default()
+                                    }),
+                                    request_context: Some(agent::RequestContext::default()),
+                                },
+                            )),
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )),
+        };
+        let frame = compressed_frame(&action);
+        let (request, uri) = open_run_request("model-less-stream", vec![frame], true);
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle(registry.clone(), request, uri),
+        )
+        .await
+        .expect("model-less HTTP/2 stream must not block waiting for a model");
+        assert!(matches!(response, RequestOrResponse::Response(_)));
+        assert!(registry.local("model-less-stream").await.is_some());
+        // Keep the response alive until after the assertion so dropping it does
+        // not disconnect the transport first.
+        let _response = response;
+    }
+
+    #[tokio::test]
+    async fn second_http2_stream_with_same_request_id_runs_again() {
+        let provider =
+            ScriptedProvider::new(vec![stop_events("first-turn"), stop_events("second-turn")]);
+        let (_directory, registry, hash) = registry_with_provider(Arc::new(provider.clone())).await;
+        let first = compressed_frame(&run_message_with(
+            "h2-shared-conversation",
+            "h2-run-1",
+            &hash,
+            "h2-user-1",
+            "first turn",
+        ));
+        let (request, uri) = open_run_request("h2-shared-request", vec![first], true);
+        let first_response = handle(registry.clone(), request, uri.clone()).await;
+        let first_body = match first_response {
+            RequestOrResponse::Response(response) => response.into_body(),
+            RequestOrResponse::Request(_) => panic!("bridge model must be served locally"),
+        };
+        assert!(
+            registry.local("h2-shared-request").await.is_some(),
+            "local transport was not created for the first HTTP/2 stream"
+        );
+        let ack_registry = registry.clone();
+        let _acker = tokio::spawn(async move {
+            let mut body = first_body;
+            loop {
+                let Ok(Some(Ok(frame))) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await
+                else {
+                    return;
+                };
+                let Some(data) = frame.data_ref() else {
+                    continue;
+                };
+                let Ok(frames) = connect::decode_frames(data) else {
+                    continue;
+                };
+                for (flags, payload) in frames {
+                    if flags & END_STREAM_FLAG != 0 {
+                        return;
+                    }
+                    let Ok(server) = agent::AgentServerMessage::decode(payload) else {
+                        continue;
+                    };
+                    if let Some(agent::agent_server_message::Message::KvServerMessage(kv)) =
+                        server.message
+                    {
+                        let ack = blob_ack(kv.id);
+                        let trace = ack_registry.trace("h2-shared-request");
+                        feed_local(
+                            &ack_registry,
+                            &HeaderMap::new(),
+                            "h2-shared-request",
+                            Bytes::from(ack.encode_to_vec()),
+                            &trace,
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while provider.request_count() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "first run did not reach the provider"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let second = compressed_frame(&run_message_with(
+            "h2-shared-conversation",
+            "h2-run-2",
+            &hash,
+            "h2-user-2",
+            "second turn",
+        ));
+        let (request, uri) = open_run_request("h2-shared-request", vec![second], true);
+        let second_response = handle(registry.clone(), request, uri).await;
+        assert!(matches!(second_response, RequestOrResponse::Response(_)));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while provider.request_count() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "second Run reusing the request id was dropped"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(second_response);
     }
 }

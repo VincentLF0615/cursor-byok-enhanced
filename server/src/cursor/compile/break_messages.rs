@@ -9,6 +9,7 @@ use crate::{
         prompting::{Mode, PromptCompiler},
         protocol::proto::agent::v1 as pb,
         services::blob_sync::BlobSynchronizer,
+        transport::TransportHandle,
     },
     model::{CanonicalMessage, MessageContent, Origin, Role},
     store::BlobId,
@@ -18,9 +19,18 @@ use crate::{
 use super::{context, images};
 
 pub(crate) enum RuntimeAction {
-    Inject(pb::InjectContextAction),
-    UserMessage(pb::UserMessageAction),
-    BackgroundCompletion(pb::BackgroundTaskCompletionAction),
+    Inject {
+        action: pb::InjectContextAction,
+        origin: Option<TransportHandle>,
+    },
+    UserMessage {
+        action: pb::UserMessageAction,
+        origin: Option<TransportHandle>,
+    },
+    BackgroundCompletion {
+        action: pb::BackgroundTaskCompletionAction,
+        origin: Option<TransportHandle>,
+    },
 }
 
 pub(crate) async fn compile_user_message_action(

@@ -19,6 +19,10 @@ pub struct DecodedAppend {
     pub message: agent::AgentClientMessage,
 }
 
+/// Marks a frame whose sequence number is allocated by the transport when the
+/// append is routed (HTTP/2 streams restart their per-stream frame counter).
+pub(crate) const AUTO_SEQNO: i64 = i64::MIN;
+
 /// The model an `AgentClientMessage` asks for, if it is a RunRequest. Both
 /// requested_model and model_details carry the id across Grok Build versions.
 pub fn model_id_of(message: &agent::AgentClientMessage) -> Option<&str> {
@@ -75,17 +79,33 @@ impl DecodedAppend {
     }
 
     pub fn trace_metadata(&self) -> serde_json::Value {
+        let seqno = if self.seqno == AUTO_SEQNO {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(self.seqno)
+        };
         let Some(message) = self.message.message.as_ref() else {
             return serde_json::json!({
-                "append_seqno": self.seqno,
+                "append_seqno": seqno,
                 "message_type": "empty",
             });
         };
         let agent::agent_client_message::Message::RunRequest(request) = message else {
-            return serde_json::json!({
-                "append_seqno": self.seqno,
+            let mut metadata = serde_json::json!({
+                "append_seqno": seqno,
                 "message_type": client_message_type(message),
             });
+            if let agent::agent_client_message::Message::ConversationAction(action) = message {
+                let (action_type, injection_id, expected_run_id, user_message_id) =
+                    conversation_action_trace(action);
+                if let Some(object) = metadata.as_object_mut() {
+                    object.insert("action_type".into(), action_type.into());
+                    object.insert("injection_id".into(), injection_id.into());
+                    object.insert("expected_run_id".into(), expected_run_id.into());
+                    object.insert("user_message_id".into(), user_message_id.into());
+                }
+            }
+            return metadata;
         };
         let (action_type, history_messages, history_images) = request
             .action
@@ -110,7 +130,7 @@ impl DecodedAppend {
             .unwrap_or(("none", 0, 0));
         let state = request.conversation_state.as_ref();
         serde_json::json!({
-            "append_seqno": self.seqno,
+            "append_seqno": seqno,
             "message_type": "run_request",
             "conversation_id": request.conversation_id,
             "model_id": self.model_id(),
@@ -121,6 +141,47 @@ impl DecodedAppend {
             "turn_count": state.map_or(0, |state| state.turns.len()),
             "prefetched_blob_count": request.pre_fetched_blobs.len(),
         })
+    }
+}
+
+fn conversation_action_trace(
+    action: &agent::ConversationAction,
+) -> (&'static str, &str, &str, &str) {
+    use agent::conversation_action::Action;
+    match action.action.as_ref() {
+        Some(Action::UserMessageAction(action)) => (
+            "user_message",
+            "",
+            "",
+            action
+                .user_message
+                .as_ref()
+                .map(|message| message.message_id.as_str())
+                .unwrap_or(""),
+        ),
+        Some(Action::InjectContextAction(action)) => {
+            let user_message_id = match action.payload.as_ref() {
+                Some(agent::inject_context_action::Payload::UserContext(context)) => context
+                    .user_message
+                    .as_ref()
+                    .map(|message| message.message_id.as_str())
+                    .unwrap_or(""),
+                _ => "",
+            };
+            (
+                "inject_context",
+                action.injection_id.as_str(),
+                action.expected_run_id.as_str(),
+                user_message_id,
+            )
+        }
+        Some(Action::BackgroundTaskCompletionAction(_)) => {
+            ("background_task_completion", "", "", "")
+        }
+        Some(Action::CancelAction(_)) => ("cancel", "", "", ""),
+        Some(Action::CancelSubagentAction(_)) => ("cancel_subagent", "", "", ""),
+        Some(_) => ("other", "", "", ""),
+        None => ("none", "", "", ""),
     }
 }
 
@@ -239,9 +300,14 @@ pub async fn append(
     ) {
         handle.emit(&events::heartbeat())?;
     }
+    let seqno = if request.seqno == AUTO_SEQNO {
+        handle.allocate_append_seqno()
+    } else {
+        request.seqno
+    };
     handle
         .command(TransportCommand::Append {
-            seqno: request.seqno,
+            seqno,
             message: Box::new(request.message),
         })
         .await?;

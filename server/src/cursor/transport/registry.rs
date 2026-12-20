@@ -38,10 +38,16 @@ pub struct TransportRegistry {
 /// stream opens slightly before the append arrives.
 const DEFAULT_ROUTE_WAIT: Duration = Duration::from_millis(20_000);
 
+/// How long an HTTP/2 `AgentService/Run` stream with buffered model-less
+/// frames waits for a model-bearing RunRequest before being treated as a
+/// local stream (mirroring the HTTP/1.1 model-less append default).
+const DEFAULT_MODEL_PEEK_WAIT: Duration = Duration::from_millis(500);
+
 struct RegistryInner {
     local: Mutex<HashMap<String, LocalTransport>>,
     next_local_generation: AtomicU64,
     route_wait_ms: AtomicU64,
+    model_peek_ms: AtomicU64,
     upstream: Mutex<HashMap<String, u64>>,
     /// Next `BidiPollResponse.seqno` for each run served through RunPoll.
     /// The output hub replays history to every new subscription, so this
@@ -133,6 +139,7 @@ impl TransportRegistry {
                 local: Mutex::new(HashMap::new()),
                 next_local_generation: AtomicU64::new(1),
                 route_wait_ms: AtomicU64::new(DEFAULT_ROUTE_WAIT.as_millis() as u64),
+                model_peek_ms: AtomicU64::new(DEFAULT_MODEL_PEEK_WAIT.as_millis() as u64),
                 upstream: Mutex::new(HashMap::new()),
                 poll_sequences: Mutex::new(HashMap::new()),
                 route_changed: Notify::new(),
@@ -329,6 +336,17 @@ impl TransportRegistry {
 
     pub fn route_wait_timeout(&self) -> Duration {
         Duration::from_millis(self.inner.route_wait_ms.load(Ordering::Relaxed).max(1))
+    }
+
+    /// Overrides how long an HTTP/2 Run stream waits for a model-bearing frame
+    /// before defaulting to a local route. Tests use a short window.
+    pub fn set_model_peek_timeout(&self, timeout: Duration) {
+        let millis = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.inner.model_peek_ms.store(millis, Ordering::Relaxed);
+    }
+
+    pub fn model_peek_timeout(&self) -> Duration {
+        Duration::from_millis(self.inner.model_peek_ms.load(Ordering::Relaxed).max(1))
     }
 
     /// Waits until the request route is decided, giving up after

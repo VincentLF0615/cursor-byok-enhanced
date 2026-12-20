@@ -60,6 +60,10 @@ pub struct ConversationOutput {
 struct PendingInjection {
     user_message: Option<pb::UserMessage>,
     delivery_batch_id: String,
+    /// Transport that forwarded this injection from another stream; delivery
+    /// state is echoed there as well so the originating client stream can
+    /// clear its queued message.
+    origin: Option<TransportHandle>,
 }
 
 struct InjectionState<'a> {
@@ -222,9 +226,10 @@ impl ConversationOutput {
                     return Err(Error::Protocol("tool result channel closed".into()));
                 }
                 Input::RuntimeAction(Some(action)) => match *action {
-                    RuntimeAction::Inject(action) => {
+                    RuntimeAction::Inject { action, origin } => {
                         self.forward_injection(
                             action,
+                            origin.as_ref(),
                             active_round.as_ref(),
                             &active_tool_calls,
                             &completions,
@@ -233,9 +238,10 @@ impl ConversationOutput {
                         )
                         .await?;
                     }
-                    RuntimeAction::UserMessage(action) => {
+                    RuntimeAction::UserMessage { action, origin } => {
                         self.forward_user_message(
                             action,
+                            origin.as_ref(),
                             active_round.as_ref(),
                             &active_tool_calls,
                             &completions,
@@ -244,9 +250,10 @@ impl ConversationOutput {
                         )
                         .await?;
                     }
-                    RuntimeAction::BackgroundCompletion(action) => {
+                    RuntimeAction::BackgroundCompletion { action, origin } => {
                         self.forward_background_completion(
                             action,
+                            origin.as_ref(),
                             active_round.as_ref(),
                             &active_tool_calls,
                             &completions,
@@ -520,14 +527,17 @@ impl ConversationOutput {
                                 let delivered_at_ms = crate::cursor::tools::runtime::now_ms()
                                     .min(i64::MAX as u64)
                                     as i64;
-                                self.handle.emit(&events::context_injection_delivered(
+                                let delivered = events::context_injection_delivered(
                                     injection_id.to_owned(),
                                     pending.delivery_batch_id.clone(),
                                     delivered_at_ms,
-                                ))?;
+                                );
+                                self.handle.emit(&delivered)?;
+                                self.emit_origin(pending.origin.as_ref(), &delivered);
                                 if let Some(user_message) = pending.user_message {
-                                    self.handle
-                                        .emit(&events::user_message_appended(user_message))?;
+                                    let appended = events::user_message_appended(user_message);
+                                    self.handle.emit(&appended)?;
+                                    self.emit_origin(pending.origin.as_ref(), &appended);
                                 }
                             }
                         }
@@ -902,9 +912,11 @@ impl ConversationOutput {
         Ok(dispatched.completion)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn forward_user_message(
         &mut self,
         action: pb::UserMessageAction,
+        origin: Option<&TransportHandle>,
         active_round: Option<&ToolRoundId>,
         active_tool_calls: &HashSet<String>,
         completions: &HashMap<String, ToolCompletion>,
@@ -915,6 +927,15 @@ impl ConversationOutput {
             Error::Protocol("Cursor user message action has no UserMessage".into())
         })?;
         let injection_id = format!("user-message:{}", user_message.message_id);
+        if self.injection_ids.contains(&injection_id) {
+            tracing::info!(
+                request_id = self.handle.request_id(),
+                origin_request_id = origin.map(|handle| handle.request_id()).unwrap_or(""),
+                user_message_id = %user_message.message_id,
+                "duplicate user message action ignored"
+            );
+            return Ok(());
+        }
         let message = compile_user_message_action(
             &action,
             self.context.mode,
@@ -926,6 +947,7 @@ impl ConversationOutput {
             injection_id,
             Some(user_message),
             message,
+            origin,
             InjectionState {
                 active_round,
                 active_tool_calls,
@@ -937,9 +959,11 @@ impl ConversationOutput {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn forward_background_completion(
         &mut self,
         action: pb::BackgroundTaskCompletionAction,
+        origin: Option<&TransportHandle>,
         active_round: Option<&ToolRoundId>,
         active_tool_calls: &HashSet<String>,
         completions: &HashMap<String, ToolCompletion>,
@@ -962,6 +986,7 @@ impl ConversationOutput {
             format!("background-completion:{event_id}"),
             Some(user_message),
             message,
+            origin,
             InjectionState {
                 active_round,
                 active_tool_calls,
@@ -983,9 +1008,11 @@ impl ConversationOutput {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn forward_injection(
         &mut self,
         action: pb::InjectContextAction,
+        origin: Option<&TransportHandle>,
         active_round: Option<&ToolRoundId>,
         active_tool_calls: &HashSet<String>,
         completions: &HashMap<String, ToolCompletion>,
@@ -1005,10 +1032,18 @@ impl ConversationOutput {
                 "InjectContextAction expected run {}, active run is {}",
                 action.expected_run_id, self.context.request_id
             );
-            self.handle.emit(&events::context_injection_rejected(
-                action.injection_id.clone(),
-                reason,
-            ))?;
+            tracing::warn!(
+                request_id = self.handle.request_id(),
+                origin_request_id = origin.map(|handle| handle.request_id()).unwrap_or(""),
+                injection_id = %action.injection_id,
+                expected_run_id = %action.expected_run_id,
+                active_request_id = %self.context.request_id,
+                %reason,
+                "context injection rejected"
+            );
+            let rejected = events::context_injection_rejected(action.injection_id.clone(), reason);
+            self.handle.emit(&rejected)?;
+            self.emit_origin(origin, &rejected);
             self.injection_ids.insert(action.injection_id);
             return Ok(());
         }
@@ -1024,6 +1059,7 @@ impl ConversationOutput {
             action.injection_id,
             user_message,
             message,
+            origin,
             InjectionState {
                 active_round,
                 active_tool_calls,
@@ -1040,6 +1076,7 @@ impl ConversationOutput {
         injection_id: String,
         user_message: Option<pb::UserMessage>,
         message: crate::model::CanonicalMessage,
+        origin: Option<&TransportHandle>,
         state: InjectionState<'_>,
     ) -> Result<()> {
         let delivery_batch_id = injection_id.clone();
@@ -1049,10 +1086,12 @@ impl ConversationOutput {
             PendingInjection {
                 user_message,
                 delivery_batch_id,
+                origin: origin.cloned(),
             },
         );
-        self.handle
-            .emit(&events::context_injection_queued(injection_id.clone()))?;
+        let queued = events::context_injection_queued(injection_id.clone());
+        self.handle.emit(&queued)?;
+        self.emit_origin(origin, &queued);
         state.interrupted_tool_calls.extend(
             state
                 .active_tool_calls
@@ -1090,6 +1129,18 @@ impl ConversationOutput {
         for id in self.tools.interrupt_for_message().await {
             let _ = self.handle.emit(&codec::abort(id));
         }
+    }
+
+    /// Echoes a delivery-state event to the transport that forwarded the
+    /// action, so a foreground stream sees queued/delivered/rejected state for
+    /// work owned by another stream. Failures are ignored: the origin stream
+    /// may already be closed.
+    fn emit_origin(&self, origin: Option<&TransportHandle>, message: &pb::AgentServerMessage) {
+        let Some(origin) = origin.filter(|origin| origin.request_id() != self.handle.request_id())
+        else {
+            return;
+        };
+        let _ = origin.emit(message);
     }
 
     fn emit_model_event(

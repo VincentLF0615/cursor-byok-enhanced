@@ -1,6 +1,9 @@
 //! Defines commands accepted by a Conversation runtime.
 
-use crate::{cursor::protocol::proto::agent::v1 as pb, Error};
+use crate::{
+    cursor::{protocol::proto::agent::v1 as pb, transport::TransportHandle},
+    Error,
+};
 
 #[derive(Debug)]
 pub enum RunFinish {
@@ -39,5 +42,12 @@ pub enum TransportCommand {
     /// A resend of a completion that was already accepted. The transport that
     /// carried the resend ends normally without touching the original run.
     FinishDuplicate,
+    /// A ConversationAction that arrived on a transport which no longer owns
+    /// the conversation's active run. The owning transport applies it to its
+    /// active generation and sends delivery state back to `origin`.
+    ForwardAction {
+        action: Box<pb::ConversationAction>,
+        origin: TransportHandle,
+    },
     Disconnect,
 }

@@ -46,6 +46,11 @@ pub(crate) struct ConversationDependencies {
 /// inherit their parent's selected model parameters.
 const REQUEST_MODEL_CAPACITY: usize = 256;
 
+/// How many recent request/run aliases are kept per conversation lookup. The
+/// mapping survives the transport closing so a late action can still be
+/// attributed to its conversation and redirected to the active run.
+const REQUEST_CONVERSATION_CAPACITY: usize = 1024;
+
 /// The resolved model and Task model overrides of one Cursor request. A Task
 /// subagent run references its parent request but resolves its own model to a
 /// bare id, so this snapshot restores the selected reasoning effort, fast flag
@@ -86,6 +91,36 @@ impl RequestModels {
     }
 }
 
+struct RequestConversations {
+    conversations: HashMap<String, ConversationId>,
+    order: VecDeque<String>,
+}
+
+impl RequestConversations {
+    fn new() -> Self {
+        Self {
+            conversations: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn remember(&mut self, alias: &str, conversation_id: &ConversationId) {
+        if !self.conversations.contains_key(alias) {
+            self.order.push_back(alias.to_owned());
+        }
+        self.conversations
+            .insert(alias.to_owned(), conversation_id.clone());
+        while self.conversations.len() > REQUEST_CONVERSATION_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if oldest != alias {
+                self.conversations.remove(&oldest);
+            }
+        }
+    }
+}
+
 struct RegistryInner {
     current: Mutex<HashMap<ConversationId, ActiveRun>>,
     pending: Mutex<HashMap<ConversationId, PendingMessages>>,
@@ -105,6 +140,11 @@ struct RegistryInner {
     /// reasoning effort, fast flag or context. The parent request's model
     /// selection is kept here for the subagent to inherit.
     request_models: Mutex<RequestModels>,
+    /// Request id / run id -> conversation id. Late ConversationActions can
+    /// arrive on a transport that no longer owns the conversation (or whose
+    /// previous request already finished); this mapping lets the runtime find
+    /// the conversation's current owner instead of dropping the action.
+    request_conversations: Mutex<RequestConversations>,
     changed: Notify,
     pub dependencies: ConversationDependencies,
 }
@@ -112,6 +152,7 @@ struct RegistryInner {
 #[derive(Clone)]
 struct ActiveRun {
     run_id: RunId,
+    transport: TransportHandle,
     handle: RunHandle,
 }
 
@@ -132,6 +173,7 @@ impl ConversationRegistry {
                 transports: Mutex::new(HashMap::new()),
                 background_completions: Mutex::new(HashMap::new()),
                 request_models: Mutex::new(RequestModels::new()),
+                request_conversations: Mutex::new(RequestConversations::new()),
                 changed: Notify::new(),
                 dependencies: ConversationDependencies {
                     store,
@@ -245,6 +287,61 @@ impl ConversationRegistry {
         self.inner.transports.lock().await.get(request_id).cloned()
     }
 
+    /// Keeps a request id or run id alias associated with its conversation so
+    /// late actions and queued follow-ups can be routed even after the
+    /// original transport closed.
+    pub(crate) async fn remember_request_conversation(
+        &self,
+        alias: &str,
+        conversation_id: &ConversationId,
+    ) {
+        if alias.is_empty() {
+            return;
+        }
+        self.inner
+            .request_conversations
+            .lock()
+            .await
+            .remember(alias, conversation_id);
+    }
+
+    pub(crate) async fn conversation_for_request(
+        &self,
+        request_id: &str,
+    ) -> Option<ConversationId> {
+        if request_id.is_empty() {
+            return None;
+        }
+        if let Some(conversation) = self
+            .inner
+            .request_conversations
+            .lock()
+            .await
+            .conversations
+            .get(request_id)
+            .cloned()
+        {
+            return Some(conversation);
+        }
+        let transports = self.inner.transports.lock().await;
+        transports
+            .get(request_id)
+            .and_then(|handle| handle.conversation_id())
+            .map(ConversationId::new)
+    }
+
+    pub(crate) async fn active_transport(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Option<TransportHandle> {
+        self.inner
+            .current
+            .lock()
+            .await
+            .get(conversation_id)
+            .map(|active| active.transport.clone())
+    }
+
     pub(crate) fn bind_transport(
         &self,
         handle: TransportHandle,
@@ -257,16 +354,25 @@ impl ConversationRegistry {
         &self,
         conversation_id: ConversationId,
         run_id: RunId,
+        transport: TransportHandle,
         handle: RunHandle,
     ) {
         let previous = self.inner.current.lock().await.insert(
-            conversation_id,
+            conversation_id.clone(),
             ActiveRun {
                 run_id: run_id.clone(),
+                transport,
                 handle,
             },
         );
         if let Some(previous) = previous.filter(|previous| previous.run_id != run_id) {
+            tracing::info!(
+                conversation_id = %conversation_id,
+                run_id = %run_id,
+                previous_run_id = %previous.run_id,
+                previous_request_id = previous.transport.request_id(),
+                "cancelling previous active run for conversation"
+            );
             previous.handle.cancel();
         }
     }

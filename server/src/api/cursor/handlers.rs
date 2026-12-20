@@ -650,21 +650,6 @@ pub(crate) async fn route_local_append(
                 parent
             }
             Err(error) => {
-                tracing::warn!(
-                    request_id = %decoded.request_id,
-                    conversation_id = conversation_id.as_deref().unwrap_or(""),
-                    action = trace_metadata
-                        .get("action_type")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("none"),
-                    has_parent_request_id = headers.contains_key("x-parent-request-id"),
-                    has_parent_tool_call_id = headers.contains_key("x-parent-agent-tool-call-id"),
-                    has_root_parent_request_id = headers.contains_key("x-root-parent-request-id"),
-                    direct_meta_parent_child_subagent = headers
-                        .contains_key("x-direct-meta-parent-child-subagent"),
-                    completion_tool_call_id = completion_tool_call_id.unwrap_or(""),
-                    "rejecting bidi append with incomplete parent headers"
-                );
                 if decoded.is_background_task_completion() {
                     // Grok Build dispatches a finished background task as its own
                     // Run without any parent headers; the completion body carries
@@ -675,11 +660,29 @@ pub(crate) async fn route_local_append(
                     tracing::info!(
                         request_id = %decoded.request_id,
                         conversation_id = conversation_id.as_deref().unwrap_or(""),
+                        has_parent_request_id = headers.contains_key("x-parent-request-id"),
+                        has_parent_tool_call_id = headers.contains_key("x-parent-agent-tool-call-id"),
+                        has_root_parent_request_id = headers.contains_key("x-root-parent-request-id"),
                         completion_tool_call_id = completion_tool_call_id.unwrap_or(""),
-                        "running client-dispatched background completion"
+                        "client-dispatched background completion has no parent headers; running on its own transport"
                     );
                     None
                 } else {
+                    tracing::warn!(
+                        request_id = %decoded.request_id,
+                        conversation_id = conversation_id.as_deref().unwrap_or(""),
+                        action = trace_metadata
+                            .get("action_type")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("none"),
+                        has_parent_request_id = headers.contains_key("x-parent-request-id"),
+                        has_parent_tool_call_id = headers.contains_key("x-parent-agent-tool-call-id"),
+                        has_root_parent_request_id = headers.contains_key("x-root-parent-request-id"),
+                        direct_meta_parent_child_subagent = headers
+                            .contains_key("x-direct-meta-parent-child-subagent"),
+                        completion_tool_call_id = completion_tool_call_id.unwrap_or(""),
+                        "rejecting bidi append with incomplete parent headers"
+                    );
                     trace.request(
                         "bidi_request",
                         trace_body.clone(),

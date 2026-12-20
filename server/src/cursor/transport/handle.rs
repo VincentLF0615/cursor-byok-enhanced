@@ -1,6 +1,9 @@
 //! Provides the request-scoped input, subscription, and terminal interface.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    atomic::{AtomicI64, Ordering},
+    Arc, OnceLock,
+};
 
 use bytes::Bytes;
 use parking_lot::RwLock;
@@ -35,6 +38,20 @@ pub struct TransportHandle {
     trace: CursorTraceRecorder,
     lifecycle: TransportLifecycle,
     disconnect: CancellationToken,
+    /// Transport-level sequence for HTTP/2 frames. One transport can be fed by
+    /// more than one client stream (for example a new Run that reuses the
+    /// request id while the previous one is still open); a per-stream 0-based
+    /// sequence would be dropped as stale by the ordered inbox.
+    next_append_seqno: Arc<AtomicI64>,
+}
+
+impl std::fmt::Debug for TransportHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TransportHandle")
+            .field("request_id", &self.request_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TransportHandle {
@@ -54,7 +71,14 @@ impl TransportHandle {
             trace,
             lifecycle: TransportLifecycle::new(),
             disconnect: CancellationToken::new(),
+            next_append_seqno: Arc::new(AtomicI64::new(0)),
         }
+    }
+
+    /// Reserves the next transport-level append sequence number for a frame
+    /// whose client-provided sequence is stream-local (HTTP/2).
+    pub(crate) fn allocate_append_seqno(&self) -> i64 {
+        self.next_append_seqno.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn request_id(&self) -> &str {
