@@ -31,7 +31,7 @@ use crate::{
     },
     model::{ConversationId, ToolCall, ToolRoundId, Usage},
     run::{CommandResult, CommitCause, RunEvent, RunFailure, RunHandle, RunOutcome, RunSession},
-    store::{Store, ToolRoundStatus},
+    store::Store,
     Error, Result,
 };
 
@@ -635,7 +635,15 @@ impl ConversationOutput {
                                 }
                             }
                             completed.insert(call_id.clone());
-                            tool_round_settled = snapshot.status == ToolRoundStatus::Settled;
+                            // The round may already look settled in the store
+                            // because a later tool result of the same round
+                            // committed before this event was processed. The
+                            // commit that settled the round is the one that
+                            // carries the completion barrier, so derive the
+                            // transition from this event instead of the shared
+                            // snapshot (a 2-call round: result B commits while
+                            // result A's event is still queued).
+                            tool_round_settled = state.barrier.is_required();
                         }
                         let final_turn = state.cause == CommitCause::FinalTurn;
                         if let CommitCause::Compaction { summary } = &state.cause {
@@ -723,11 +731,6 @@ impl ConversationOutput {
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
                         } else if tool_round_settled {
-                            if !state.barrier.is_required() {
-                                return Err(Error::Protocol(
-                                    "settled tool round has no completion barrier".into(),
-                                ));
-                            }
                             let (ready, published) = oneshot::channel();
                             worker
                                 .jobs

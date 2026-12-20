@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.47**，对应插件 `0.3.0`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.48**，对应插件 `0.3.1`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -197,7 +197,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.47
+  --version          → 输出 0.2.48
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -217,7 +217,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.47`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.48`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -233,7 +233,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 - SQLite 内存库使用**单连接**常驻池（`max_connections=1`，不回收），避免 shared-cache 表级锁返回 `SQLITE_LOCKED`（不走 `busy_timeout`），也降低内存与调度开销；
 - 迁移、查询、工具轮次、压缩（`latest_context_usage` 锚点）与普通模式一致，但不创建/写入 `bridge.db`；
-- tracing 诊断在轻量模式下关闭（`off` 过滤器，stdout 的 `ready` / `catalogue` 事件不变）；迁移阶段跳过 `log_sqlite_state` 等诊断查询；官方目录缓存只保留内存副本，Agent Review 统计文件与 bidi 解码失败转储不落盘；
+- tracing 诊断在轻量模式下仅保留 `cursor_server=error`（正常转发零日志，stdout 的 `ready` / `catalogue` 事件不变）；迁移阶段跳过 `log_sqlite_state` 等诊断查询；官方目录缓存只保留内存副本，Agent Review 统计文件与 bidi 解码失败转储不落盘；
 - `CallRecorder` 仅保留每次模型调用的 `start` / `usage` / `finish` 最小记录；不记录请求体、响应头、首字/首有效响应计时与响应分片，不产生分片缓冲与定时任务；
 - `CursorTraceService` 不启动 worker，trace recorder 初始即 DISABLED，事件零分配；
 - 内存库无法记住端口；由插件托管时通过 `CURSOR_BRIDGE_PROXY_PORT` 传入上次端口，自托管可直接设置该变量；端口被占用时由代理监听器回退随机端口并重新持久化。

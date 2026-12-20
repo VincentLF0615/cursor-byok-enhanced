@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.48 — 2026-12-20
+
+- **修复（多工具调用工具轮竞态导致子代理/流中断 `settled tool round has no completion barrier`）**：
+  - **根因**：`conversation/output.rs` 在处理 `CommitCause::ToolResult` 时，用重新查询的 `tool_round` 实时快照 `status == Settled` 判断“本次提交是否结清本轮”。同一轮有 ≥2 个工具调用时，结果 A 提交（未结清，无 barrier）后结果 B 很快提交（结清，带 barrier）；输出任务若在 B 提交后才处理 A，则看到已结清快照而 A 没有 barrier，抛出 Protocol 错误并中断整条 Run 流，客户端表现为 `ConnectError: [invalid_argument] settled tool round has no completion barrier` 并反复 resume 重试，最终子代理 `Stopped with error`。轻量模式单连接 SQLite 使输出只读查询排在结清提交之后，竞态几乎必然触发；默认模式 WAL 多连接下同样存在但偶发。
+  - **修复**：`tool_round_settled` 改为取自本次提交事件自带的 `state.barrier.is_required()`（引擎在 `committed.settled == true` 时才附加 barrier），删除基于过期快照的误报错误分支；快照只用于读取工具调用详情。`BreakMessages` 中断路径同样按每条结果的 barrier 处理结清。
+  - **测试**：新增 `server/tests/tool_round_barrier.rs`（一轮两个 Read 调用、两个结果连续回传）：轻量单线程在修复前首轮必现失败，修复后轻量/默认与并发场景均通过；全量 `cargo test -p cursor-server` 406 项通过。
+- **轻量模式日志策略调整**：`init_diagnostics` 的轻量过滤器从 `off` 改为 `cursor_server=error`——正常转发仍零日志，仅协议/存储等错误写入 stderr（由插件落入 `engine.log`），便于定位问题；迁移诊断输出、观测明细与 Cursor trace 仍保持关闭。
+- 版本号升至 0.2.48。
+
 ## 0.2.47 — 2026-12-20
 
 - **轻量模式真正轻量化（`CURSOR_BRIDGE_RUN_MODE=lite`，默认模式不受影响）**：
