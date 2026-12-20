@@ -114,6 +114,7 @@ pub fn tool_query(
                         reason: reason.clone(),
                     }),
                 ),
+                Some(ReviewDecision::PlainManualApproval) => (false, None),
                 None => (
                     false,
                     smart_mode_approval(call, "requestSmartModeApproval", "smartModeBlockReason")?,

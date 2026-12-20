@@ -479,6 +479,13 @@ fn apply_shell_review(args: &mut pb::ShellArgs, review: Option<&ReviewDecision>)
                 reason: reason.clone(),
             });
         }
+        // Experimental plain manual approval: no classifier reason is attached
+        // so the client falls back to its default approval card.
+        ReviewDecision::PlainManualApproval => {
+            args.skip_approval = false;
+            args.smart_mode_classifier_allowed = false;
+            args.smart_mode_approval = None;
+        }
     }
 }
 
@@ -496,6 +503,7 @@ fn mcp_review_fields(
             }),
             false,
         ),
+        Some(ReviewDecision::PlainManualApproval) => (None, false),
         None => (model_approval, false),
     }
 }
@@ -511,6 +519,7 @@ fn review_approval(
             request_id: call.call_id.clone(),
             reason: reason.clone(),
         }),
+        Some(ReviewDecision::PlainManualApproval) => None,
         None => model_approval,
     }
 }
@@ -685,6 +694,25 @@ mod tests {
         let approval = args.smart_mode_approval.expect("manual approval");
         assert_eq!(approval.reason, "destructive");
         assert_eq!(approval.request_id, "call-1");
+
+        // The experimental plain approval keeps the call manual but carries no
+        // smart-mode reason, so the client renders its default approval card.
+        let plain = request(
+            1,
+            &call,
+            &ExecContext::default(),
+            Some(&ReviewDecision::PlainManualApproval),
+        )
+        .unwrap();
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = plain.message else {
+            panic!("expected an ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::ShellStreamArgs(args)) = exec.message else {
+            panic!("expected ShellStreamArgs");
+        };
+        assert!(!args.skip_approval);
+        assert!(!args.smart_mode_classifier_allowed);
+        assert!(args.smart_mode_approval.is_none());
     }
 
     #[test]

@@ -205,7 +205,9 @@ impl ToolDispatcher {
     /// Runs the Auto-Review classifier for one reviewable call when the client
     /// enabled Auto-Review for this turn. Any classifier failure fails closed
     /// to a manual approval with a reason naming the source, failure kind and
-    /// elapsed time instead of one generic sentence.
+    /// elapsed time instead of one generic sentence. A manual-approval
+    /// decision is remembered per (conversation, tool call) so a resumed Run
+    /// replaying the same pending call reuses it instead of classifying again.
     async fn review_call(
         &self,
         call: &ToolCall,
@@ -221,76 +223,122 @@ impl ToolDispatcher {
         }
         let args = auto_review::build_args(call, context, messages, dynamic_mcp)?;
         let state = self.auto_review.as_ref()?;
-        let provider = self.provider.clone()?;
-        let store = self.store.as_ref()?;
-        let decision = match auto_review::classify(
-            state,
-            provider,
-            store,
-            &review_context.headers,
-            &args,
-            &review_context.workspace_paths,
-        )
-        .await
+        let mut reused = false;
+        let decision = if let Some(cached) =
+            state.cached_approval(&context.conversation_id, &call.call_id)
         {
-            Ok(outcome) => {
-                let review = match ReviewDecision::from_result(Some(&outcome.result)) {
-                    // A backup verdict is still a real verdict; name its
-                    // source so the approval card shows who blocked the call.
-                    ReviewDecision::Block { reason }
-                        if outcome.source == auto_review::ClassifySource::BackupMagpie =>
-                    {
-                        ReviewDecision::Block {
-                            reason: format!("备用审核（Magpie 模型复核）：{reason}"),
-                        }
-                    }
-                    other => other,
-                };
-                tracing::info!(
-                    tool_call_id = call.call_id,
-                    tool = call.name,
-                    source = outcome.source.as_str(),
-                    elapsed_ms = outcome.elapsed.as_millis() as u64,
-                    server_ms = outcome.server_ms.unwrap_or_default(),
-                    attempts = outcome.attempts,
-                    fallback_used = outcome.fallback.is_some(),
-                    fallback_from = outcome
-                        .fallback
-                        .as_ref()
-                        .map(|error| error.failure.kind())
-                        .unwrap_or(""),
-                    "auto review classifier call finished"
-                );
-                review
+            reused = true;
+            match cached {
+                auto_review::CachedApproval::Block { reason } => ReviewDecision::Block { reason },
+                auto_review::CachedApproval::Plain => ReviewDecision::PlainManualApproval,
             }
-            Err(failure) => {
-                let reason = failure.manual_reason();
-                tracing::warn!(
-                    tool_call_id = call.call_id,
-                    tool = call.name,
-                    source = failure.primary.source.as_str(),
-                    error_kind = failure.primary.failure.kind(),
-                    stage = failure.primary.failure.stage(),
-                    elapsed_ms = failure.primary.elapsed.as_millis() as u64,
-                    attempts = failure.primary.attempts,
-                    fallback_used = failure.backup.is_some(),
-                    backup_error_kind = failure
-                        .backup
-                        .as_ref()
-                        .map(|error| error.failure.kind())
-                        .unwrap_or(""),
-                    error = %failure.primary,
-                    backup_error = failure
-                        .backup
-                        .as_ref()
-                        .map(|error| error.to_string())
-                        .unwrap_or_default(),
-                    reason = reason.as_str(),
-                    "auto review classifier failed; requiring manual approval"
-                );
-                ReviewDecision::Block { reason }
+        } else {
+            let provider = self.provider.clone()?;
+            let store = self.store.as_ref()?;
+            match auto_review::classify(
+                state,
+                provider,
+                store,
+                &review_context.headers,
+                &args,
+                &review_context.workspace_paths,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    let review = match ReviewDecision::from_result(Some(&outcome.result)) {
+                        // A backup verdict is still a real verdict; name its
+                        // source so the approval card shows who blocked the call.
+                        ReviewDecision::Block { reason }
+                            if outcome.source == auto_review::ClassifySource::BackupMagpie =>
+                        {
+                            ReviewDecision::Block {
+                                reason: format!("备用审核（Magpie 模型复核）：{reason}"),
+                            }
+                        }
+                        other => other,
+                    };
+                    if let ReviewDecision::Block { reason } = &review {
+                        state.remember_approval(
+                            &context.conversation_id,
+                            &call.call_id,
+                            auto_review::CachedApproval::Block {
+                                reason: reason.clone(),
+                            },
+                        );
+                    }
+                    tracing::info!(
+                        tool_call_id = call.call_id,
+                        tool = call.name,
+                        source = outcome.source.as_str(),
+                        elapsed_ms = outcome.elapsed.as_millis() as u64,
+                        server_ms = outcome.server_ms.unwrap_or_default(),
+                        attempts = outcome.attempts,
+                        fallback_used = outcome.fallback.is_some(),
+                        fallback_from = outcome
+                            .fallback
+                            .as_ref()
+                            .map(|error| error.failure.kind())
+                            .unwrap_or(""),
+                        "auto review classifier call finished"
+                    );
+                    review
+                }
+                Err(failure) => {
+                    let reason = failure.manual_reason();
+                    let plain = state.config().plain_approval_on_failure;
+                    tracing::warn!(
+                        tool_call_id = call.call_id,
+                        tool = call.name,
+                        source = failure.primary.source.as_str(),
+                        error_kind = failure.primary.failure.kind(),
+                        stage = failure.primary.failure.stage(),
+                        elapsed_ms = failure.primary.elapsed.as_millis() as u64,
+                        attempts = failure.primary.attempts,
+                        fallback_used = failure.backup.is_some(),
+                        backup_error_kind = failure
+                            .backup
+                            .as_ref()
+                            .map(|error| error.failure.kind())
+                            .unwrap_or(""),
+                        error = %failure.primary,
+                        backup_error = failure
+                            .backup
+                            .as_ref()
+                            .map(|error| error.to_string())
+                            .unwrap_or_default(),
+                        plain_manual_approval = plain,
+                        reason = reason.as_str(),
+                        "auto review classifier failed; requiring manual approval"
+                    );
+                    if plain {
+                        state.remember_approval(
+                            &context.conversation_id,
+                            &call.call_id,
+                            auto_review::CachedApproval::Plain,
+                        );
+                        ReviewDecision::PlainManualApproval
+                    } else {
+                        state.remember_approval(
+                            &context.conversation_id,
+                            &call.call_id,
+                            auto_review::CachedApproval::Block {
+                                reason: reason.clone(),
+                            },
+                        );
+                        ReviewDecision::Block { reason }
+                    }
+                }
             }
         };
+        if reused {
+            tracing::info!(
+                tool_call_id = call.call_id,
+                tool = call.name,
+                conversation_id = context.conversation_id.as_str(),
+                "auto review approval decision reused for resumed tool call"
+            );
+        }
         match &decision {
             ReviewDecision::Allow => tracing::info!(
                 tool_call_id = call.call_id,
@@ -300,8 +348,15 @@ impl ToolDispatcher {
             ReviewDecision::Block { reason } => tracing::info!(
                 tool_call_id = call.call_id,
                 tool = call.name,
+                reused,
                 reason = reason.as_str(),
                 "auto review blocked tool call"
+            ),
+            ReviewDecision::PlainManualApproval => tracing::info!(
+                tool_call_id = call.call_id,
+                tool = call.name,
+                reused,
+                "auto review dispatching plain manual approval"
             ),
         }
         Some(decision)
@@ -333,6 +388,35 @@ impl ToolDispatcher {
             review,
         )
         .await?;
+        if matches!(
+            review,
+            Some(ReviewDecision::Block { .. } | ReviewDecision::PlainManualApproval)
+        ) {
+            let message_id = started
+                .messages
+                .iter()
+                .find_map(|message| match &message.message {
+                    Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => {
+                        Some(exec.id)
+                    }
+                    Some(pb::agent_server_message::Message::InteractionQuery(query)) => {
+                        Some(query.id)
+                    }
+                    _ => None,
+                });
+            let reason = match review {
+                Some(ReviewDecision::Block { reason }) => reason.as_str(),
+                _ => "",
+            };
+            tracing::info!(
+                tool_call_id = call.call_id,
+                tool = call.name,
+                message_id = message_id.unwrap_or_default(),
+                plain_manual_approval = matches!(review, Some(ReviewDecision::PlainManualApproval)),
+                reason,
+                "auto review manual approval request dispatched"
+            );
+        }
         messages.extend(started.messages);
         Ok(DispatchedTool {
             messages,
@@ -636,6 +720,48 @@ mod tests {
             approval.reason
         );
         assert_eq!(approval.request_id, "call-1");
+    }
+
+    #[tokio::test]
+    async fn auto_review_reuses_a_block_decision_for_a_replayed_tool_call() {
+        // A resumed Run replays the same pending tool call; the recorded Block
+        // decision must be reused instead of calling the classifier again
+        // (the provider has no second response configured, so classifying
+        // again would surface a malformed-response reason instead).
+        let dispatcher = dispatcher_for("BLOCK", "destroys the workspace").await;
+        let first = dispatch_shell(&dispatcher).await;
+        let first_approval = first.smart_mode_approval.expect("manual approval");
+        assert_eq!(first_approval.reason, "destroys the workspace");
+
+        let replay = dispatch_shell(&dispatcher).await;
+        assert!(!replay.skip_approval);
+        assert!(!replay.smart_mode_classifier_allowed);
+        let approval = replay.smart_mode_approval.expect("manual approval");
+        assert_eq!(approval.reason, "destroys the workspace");
+        assert_eq!(approval.request_id, "call-1");
+    }
+
+    #[tokio::test]
+    async fn auto_review_plain_approval_on_failure_omits_the_reason() {
+        let dispatcher =
+            dispatcher_with_events(Some(vec![ModelEvent::Done(FinishReason::Stop)])).await;
+        let state = dispatcher.auto_review.as_ref().expect("auto review state");
+        let mut config = state.config();
+        config.plain_approval_on_failure = true;
+        state.set_config(config);
+
+        let first = dispatch_shell(&dispatcher).await;
+        assert!(!first.skip_approval);
+        assert!(!first.smart_mode_classifier_allowed);
+        assert!(
+            first.smart_mode_approval.is_none(),
+            "the experimental plain approval must not carry smart_mode_approval"
+        );
+
+        // The replayed pending call keeps the plain manual approval.
+        let replay = dispatch_shell(&dispatcher).await;
+        assert!(!replay.skip_approval);
+        assert!(replay.smart_mode_approval.is_none());
     }
 
     #[tokio::test]

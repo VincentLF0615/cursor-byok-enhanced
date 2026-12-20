@@ -116,6 +116,12 @@ pub struct AutoReviewConfig {
     /// RPC is repeated; the tool call and the conversation are never replayed.
     pub retry_once: bool,
     pub backup: AutoReviewBackupConfig,
+    /// Experimental compatibility switch: when a classifier failure would
+    /// fall back to manual approval, dispatch a plain manual approval
+    /// (`skip_approval=false` without `smart_mode_approval`). Used to diagnose
+    /// clients that do not render the approval card when a classifier reason
+    /// is present. Explicit classifier blocks are unaffected.
+    pub plain_approval_on_failure: bool,
 }
 
 impl Default for AutoReviewConfig {
@@ -127,6 +133,7 @@ impl Default for AutoReviewConfig {
             magpie_timeout_seconds: DEFAULT_CLASSIFIER_TIMEOUT_SECONDS,
             retry_once: true,
             backup: AutoReviewBackupConfig::default(),
+            plain_approval_on_failure: false,
         }
     }
 }
@@ -201,15 +208,36 @@ fn clamp_classifier_timeout(seconds: u64) -> u64 {
     seconds.clamp(1, MAX_CLASSIFIER_TIMEOUT_SECONDS)
 }
 
+/// How long a manual-approval decision stays reusable for a resumed pending
+/// tool call with the same `tool_call_id`.
+const APPROVAL_REUSE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// A manual-approval decision remembered for a pending tool call. A resumed
+/// Run replays the same pending tool call round; reusing the recorded
+/// decision avoids calling the classifier again (and timing out again).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CachedApproval {
+    Block {
+        reason: String,
+    },
+    /// Experimental plain manual approval without `smart_mode_approval`.
+    Plain,
+}
+
+type ApprovalKey = (String, String);
+type ApprovalCache = Arc<RwLock<HashMap<ApprovalKey, (CachedApproval, Instant)>>>;
+
 /// Shared runtime state: the startup config, a Cursor HTTP client pool for the
 /// official classifier and its endpoint URL (overridable in integration
-/// tests). Cloned into the transport registry and the API handler; the config
-/// is only written before serving.
+/// tests), plus recently recorded manual-approval decisions keyed by
+/// `(conversation_id, tool_call_id)`. Cloned into the transport registry and
+/// the API handler; the config is only written before serving.
 #[derive(Clone)]
 pub struct AutoReviewState {
     config: Arc<RwLock<AutoReviewConfig>>,
     clients: NetworkClients,
     official_url: Arc<RwLock<String>>,
+    approvals: ApprovalCache,
 }
 
 impl AutoReviewState {
@@ -218,6 +246,7 @@ impl AutoReviewState {
             config: Arc::new(RwLock::new(AutoReviewConfig::default())),
             clients: NetworkClients::new(store),
             official_url: Arc::new(RwLock::new(OFFICIAL_CLASSIFIER_URL.to_owned())),
+            approvals: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -245,6 +274,35 @@ impl AutoReviewState {
         let base = base.as_ref().trim_end_matches('/');
         *self.official_url.write() = format!("{base}{CLASSIFY_AUTO_REVIEW_PATH}");
     }
+
+    /// Manual-approval decision recorded for this conversation's tool call, if
+    /// it is still fresh. Used when a resumed Run replays the pending call.
+    pub fn cached_approval(
+        &self,
+        conversation_id: &str,
+        tool_call_id: &str,
+    ) -> Option<CachedApproval> {
+        let now = Instant::now();
+        let mut approvals = self.approvals.write();
+        approvals.retain(|_, (_, expires_at)| *expires_at > now);
+        approvals
+            .get(&(conversation_id.to_owned(), tool_call_id.to_owned()))
+            .map(|(approval, _)| approval.clone())
+    }
+
+    /// Remembers a manual-approval decision so a replay of the same pending
+    /// tool call does not classify it again.
+    pub fn remember_approval(
+        &self,
+        conversation_id: &str,
+        tool_call_id: &str,
+        approval: CachedApproval,
+    ) {
+        self.approvals.write().insert(
+            (conversation_id.to_owned(), tool_call_id.to_owned()),
+            (approval, Instant::now() + APPROVAL_REUSE_TTL),
+        );
+    }
 }
 
 /// Per-turn Auto-Review settings carried from the hydrated request context to
@@ -262,7 +320,13 @@ pub struct AutoReviewContext {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewDecision {
     Allow,
-    Block { reason: String },
+    /// Manual approval carrying a classifier reason (`smart_mode_approval`).
+    Block {
+        reason: String,
+    },
+    /// Experimental plain manual approval: `skip_approval=false` without
+    /// `smart_mode_approval`, so the client shows its default approval card.
+    PlainManualApproval,
 }
 
 impl ReviewDecision {
@@ -1568,6 +1632,7 @@ mod tests {
         assert_eq!(config.magpie_timeout_seconds, 15);
         assert!(config.retry_once);
         assert!(!config.backup.enabled);
+        assert!(!config.plain_approval_on_failure);
         assert_eq!(config.official_timeout(), Duration::from_secs(15));
         assert_eq!(config.magpie_timeout(), Duration::from_secs(15));
         // A legacy settings file only carries mode and model.
@@ -1576,16 +1641,18 @@ mod tests {
         assert_eq!(parsed, config);
         // New fields round-trip in camelCase for the console and desktop API.
         let parsed: AutoReviewConfig = serde_json::from_str(
-            r#"{"mode":"official","model":"","officialTimeoutSeconds":30,"magpieTimeoutSeconds":20,"retryOnce":false,"backup":{"enabled":true,"model":"group/backup"}}"#,
+            r#"{"mode":"official","model":"","officialTimeoutSeconds":30,"magpieTimeoutSeconds":20,"retryOnce":false,"plainApprovalOnFailure":true,"backup":{"enabled":true,"model":"group/backup"}}"#,
         )
         .unwrap();
         assert_eq!(parsed.official_timeout(), Duration::from_secs(30));
         assert_eq!(parsed.magpie_timeout(), Duration::from_secs(20));
         assert!(!parsed.retry_once);
+        assert!(parsed.plain_approval_on_failure);
         assert_eq!(parsed.backup_model(), Some("group/backup"));
         let serialized = serde_json::to_value(&parsed).unwrap();
         assert_eq!(serialized["officialTimeoutSeconds"], 30);
         assert_eq!(serialized["retryOnce"], false);
+        assert_eq!(serialized["plainApprovalOnFailure"], true);
         assert_eq!(serialized["backup"]["model"], "group/backup");
     }
 

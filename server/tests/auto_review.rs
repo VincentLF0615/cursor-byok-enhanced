@@ -744,6 +744,7 @@ async fn official_timeout_retries_once_then_the_backup_reviews() {
         official_timeout_seconds: 1,
         magpie_timeout_seconds: 5,
         retry_once: true,
+        plain_approval_on_failure: false,
         backup: AutoReviewBackupConfig {
             enabled: true,
             model: "group/classifier".into(),
@@ -797,6 +798,7 @@ async fn backup_timeout_falls_back_to_manual_approval() {
         official_timeout_seconds: 1,
         magpie_timeout_seconds: 1,
         retry_once: false,
+        plain_approval_on_failure: false,
         backup: AutoReviewBackupConfig {
             enabled: true,
             model: "group/classifier".into(),

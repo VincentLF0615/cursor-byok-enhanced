@@ -156,6 +156,19 @@ impl RunEngine {
             pending_tool_round: Some(round),
         } = &prepared.action
         {
+            let call_ids = round
+                .calls
+                .iter()
+                .map(|call| call.call_id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::info!(
+                conversation_id = prepared.conversation_id.as_str(),
+                run_id = %prepared.run_id,
+                calls = round.calls.len(),
+                tool_call_ids = call_ids.as_str(),
+                "resuming pending tool round from conversation state"
+            );
             checkpoint = match super::tool_round::execute(
                 &self.store,
                 prepared,

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.44 — 2026-12-20
+
+- **改进（issue #44 补充反馈：会话恢复时重复分类/再次超时，审批请求缺少下发与恢复日志）**：
+  - **恢复重放复用审批决定**：`AutoReviewState` 新增按 `(conversation_id, tool_call_id)` 记录的最近手动审批决定（TTL 10 分钟）：`CachedApproval::Block{reason}` 或实验模式 `CachedApproval::Plain`。`review_call` 命中缓存时直接复用（不再调用分类器、不再等待一次超时），日志输出 `auto review approval decision reused for resumed tool call`，原 `auto review blocked tool call` 增加 `reused` 字段；`RunAction::Resume` 重放 pending tool round 时输出 `resuming pending tool round from conversation state`（`run_id` / `calls` / `tool_call_ids`）。
+  - **审批下发日志**：`ToolDispatcher::start` 在派发 `Block` / `PlainManualApproval` 后输出 `auto review manual approval request dispatched`（`tool_call_id` / `tool` / `message_id` / `reason` / `plain_manual_approval`），便于核对审批请求已发往客户端。
+  - **实验开关 `plainApprovalOnFailure`（默认关闭）**：开启后，分类器**失败**（超时 / 网络错误 / 5xx / 空响应 / 无效响应等，不含分类器明确拒绝）转手动审批时，不再写 `smart_mode_approval`（仅 `skip_approval=false` + `smart_mode_classifier_allowed=false`），让客户端走默认手动审批卡片，用于排查「带分类原因时不显示审批按钮」的客户端问题；明确的 `ALLOW` / `BLOCK` 判定不受影响。`ReviewDecision` 新增 `PlainManualApproval`，Shell / MCP / WebFetch / fetch_mcp_resource 编码均已适配。
+  - `AutoReviewConfig` 新增 camelCase serde 字段 `plainApprovalOnFailure`（默认 `false`），旧配置缺省自动补齐。
+- **测试**：新增 `auto_review_reuses_a_block_decision_for_a_replayed_tool_call`、`auto_review_plain_approval_on_failure_omits_the_reason`、`shell_plain_manual_approval_omits_smart_mode_approval` 与配置序列化断言；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server`（259 单测 + 全部集成测试）全部通过。
+- 版本号升至 0.2.44。
+
 ## 0.2.43 — 2026-12-20
 
 - **改进（issue #44：Auto-Review 官方分类器偶发超时后直接转人工，失败类型与来源不可区分）**：

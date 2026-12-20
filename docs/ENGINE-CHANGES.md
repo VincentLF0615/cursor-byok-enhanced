@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.43**，对应插件 `0.2.96`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.44**，对应插件 `0.2.97`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -116,6 +116,12 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 **测试**：`server/tests/auto_review.rs`（本地 Magpie 分类、失败 fail-closed、官方转发与鉴权头保留、无内联上下文请求上下文并应用 Magpie 审核；0.2.43 新增超时阈值与可配置生效、明确拒绝不触发备用、超时重试后转备用、备用超时、401 不重试不备用、瞬时 5xx 单次重试与 `attempt_index=1`）及 `cursor/tools` 派发/编码单测；真实 Grok Build 3.35.4 界面验证官方与 Magpie 的允许/拦截流程。
 
+**0.2.44（issue #44 补充反馈）恢复重放与审批下发**：
+
+- `AutoReviewState` 记录最近手动审批决定（`(conversation_id, tool_call_id)` → `CachedApproval::{Block{reason}, Plain}`，TTL 10 分钟）；`review_call` 在重放同一 pending 调用时复用缓存，跳过分类器（不再二次超时），并记录 `auto review approval decision reused for resumed tool call` / `reused`。
+- `RunAction::Resume` 重放 pending tool round 时记录 `resuming pending tool round from conversation state`（`run_id` / `calls` / `tool_call_ids`）；`ToolDispatcher::start` 在派发 Block / PlainManualApproval 后记录 `auto review manual approval request dispatched`（`message_id` / `reason` / `plain_manual_approval`）。
+- 实验开关 `plainApprovalOnFailure`（默认关闭）：分类器**失败**转手动审批时不写 `smart_mode_approval`（`skip_approval=false` + `smart_mode_classifier_allowed=false`），走客户端默认审批卡片；明确的 ALLOW/BLOCK 不受影响。`ReviewDecision::PlainManualApproval` 已覆盖 Shell / MCP / WebFetch / fetch_mcp_resource 编码。
+
 ---
 
 ### 1.9 Checkpoint system 消息编码为字符串（issue #36）
@@ -164,7 +170,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.43
+  --version          → 输出 0.2.44
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -184,7 +190,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.43`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.44`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
