@@ -111,7 +111,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
                 "context_window_tokens":m.context.filter(|v| *v > 0),
-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.46"}
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.47"}
             });
             if let Some(endpoint) = openai_endpoint {
                 value["openai_endpoint"] = json!(endpoint);
@@ -142,13 +142,18 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
 /// Diagnostics go to stderr: stdout carries the ready event the supervisor
 /// parses, so log output must never share that stream. The supervisor already
 /// redirects stderr into the size-limited engine log.
-fn init_diagnostics() {
+fn init_diagnostics(lite: bool) {
     use tracing_subscriber::prelude::*;
+    // Lite mode is the silent path: nothing is formatted or written to stderr
+    // (the supervisor discards it as well). Normal mode keeps RUST_LOG.
+    let filter = if lite {
+        tracing_subscriber::EnvFilter::new("off")
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "cursor_server=info".into())
+    };
     tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "cursor_server=info".into()),
-        )
+        .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
@@ -159,17 +164,21 @@ fn init_diagnostics() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    init_diagnostics();
+    // Lite mode keeps SQLite in process memory. Request forwarding, runs and
+    // tool rounds keep working, but nothing is written to data/bridge.db.
+    let lite = std::env::var("CURSOR_BRIDGE_RUN_MODE").as_deref() == Ok("lite");
+    config::set_lite_mode(lite);
+    init_diagnostics(lite);
     config::set_subagent_sync(
         std::env::var("CURSOR_BRIDGE_SUBAGENT_MODE").as_deref() == Ok("sync"),
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.46");
+        println!("0.2.47");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.46\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.47\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -199,9 +208,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         default_model_hash,
     } = catalogue(&contents)?;
     let root = config::managed_data_dir()?;
-    // Lite mode keeps SQLite in process memory. Request forwarding, runs and
-    // tool rounds keep working, but nothing is written to data/bridge.db.
-    let lite = std::env::var("CURSOR_BRIDGE_RUN_MODE").as_deref() == Ok("lite");
     let store = if lite {
         Store::connect_lite().await?
     } else {

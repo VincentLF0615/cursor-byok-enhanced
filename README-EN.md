@@ -148,7 +148,7 @@ The connection file is hot-reloaded within 2 seconds and emits `{"event":"catalo
 | Variable | Value | Purpose |
 |---|---|---|
 | `CURSOR_BYOK_DATA_DIR` | absolute path, **required** | root for CA, `bridge.db`, rules; relative paths are rejected |
-| `CURSOR_BRIDGE_RUN_MODE` | `lite` | in-memory SQLite; never creates or writes `bridge.db` |
+| `CURSOR_BRIDGE_RUN_MODE` | `lite` | in-memory SQLite on a single pinned connection; never creates or writes `bridge.db`; disables tracing and observability detail (llm_calls keeps only start/usage/finish, no Cursor traces) |
 | `CURSOR_BRIDGE_PROXY_PORT` | port | reuse the previous proxy port in lite mode; falls back to a random port if busy |
 | `CURSOR_BRIDGE_SUBAGENT_MODE` | `sync` | force Task subagents to run inline (`run_in_background=false`) |
 | `CURSOR_BRIDGE_OFFICIAL_MODELS` | `1` | drop `LocalCatalogOnly` and merge the official Cursor catalogue with local models; official requests pass through |

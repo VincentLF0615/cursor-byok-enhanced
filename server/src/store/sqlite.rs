@@ -14,6 +14,9 @@ use super::{migrations, writer::WriteCoordinator};
 pub struct Store {
     pub(crate) pool: SqlitePool,
     pub(crate) writes: WriteCoordinator,
+    /// True for the in-memory light mode. Recording, trace collection and
+    /// diagnostics key off this flag so the normal mode path stays untouched.
+    lite: bool,
 }
 
 impl Store {
@@ -28,16 +31,21 @@ impl Store {
         Self::connect_mode("sqlite::memory:", true).await
     }
 
+    pub fn is_lite(&self) -> bool {
+        self.lite
+    }
+
     async fn connect_mode(database_url: &str, in_memory: bool) -> Result<Self> {
         let mut options = SqliteConnectOptions::from_str(database_url)?
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
-        let mut pool = SqlitePoolOptions::new().max_connections(8);
+        let mut pool = SqlitePoolOptions::new().max_connections(if in_memory { 1 } else { 8 });
         if in_memory {
-            // A shared-cache in-memory database exists only while a connection
-            // is open. Keep one connection for the life of the process and
-            // never recycle it, otherwise an idle bridge would wake up to an
-            // empty database with no schema.
+            // The in-memory database lives exactly as long as its connection.
+            // A single connection pinned for the process lifetime both keeps
+            // the schema alive and avoids SQLite shared-cache table locks,
+            // which return SQLITE_LOCKED without honouring busy_timeout when
+            // concurrent connections read and write the same table.
             options = options
                 .create_if_missing(false)
                 .journal_mode(SqliteJournalMode::Memory)
@@ -57,10 +65,11 @@ impl Store {
         }
         let database_path = options.get_filename().to_owned();
         let pool = pool.connect_with(options).await?;
-        migrations::run(&pool, &database_path).await?;
+        migrations::run(&pool, &database_path, in_memory).await?;
         Ok(Self {
             pool,
             writes: WriteCoordinator::default(),
+            lite: in_memory,
         })
     }
 
@@ -74,4 +83,38 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lite_store_serializes_concurrent_reads_and_writes_on_one_connection() {
+        let store = Store::connect_lite().await.unwrap();
+        assert!(store.is_lite());
+        let mut tasks = Vec::new();
+        for index in 0..8 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                for round in 0..25 {
+                    store
+                        .set_detailed_logging((index + round) % 2 == 0)
+                        .await
+                        .unwrap();
+                    store.detailed_logging().await.unwrap();
+                    let hash = format!("hash-{index}-{round}");
+                    store
+                        .set_bridge_default_model_hash(Some(&hash))
+                        .await
+                        .unwrap();
+                    store.bridge_default_model_hash().await.unwrap();
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(store.pool().size(), 1);
+    }
 }

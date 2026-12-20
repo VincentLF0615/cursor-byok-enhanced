@@ -19,22 +19,34 @@ const TRACE_QUEUE_CAPACITY: usize = 512;
 
 #[derive(Clone)]
 pub struct CursorTraceService {
-    sender: mpsc::Sender<TraceEvent>,
+    sender: Option<mpsc::Sender<TraceEvent>>,
 }
 
 impl CursorTraceService {
     pub fn new(store: Store) -> Self {
+        if store.is_lite() {
+            // Lite mode writes no trace rows: skip the worker and channel so
+            // request paths never allocate trace events.
+            return Self { sender: None };
+        }
         let (sender, receiver) = mpsc::channel(TRACE_QUEUE_CAPACITY);
         tokio::spawn(worker::run(store, receiver));
-        Self { sender }
+        Self {
+            sender: Some(sender),
+        }
     }
 
     pub fn recorder(&self, request_id: &str) -> CursorTraceRecorder {
+        let activation = if self.sender.is_some() {
+            TRACE_UNKNOWN
+        } else {
+            TRACE_DISABLED
+        };
         CursorTraceRecorder {
             request_id: Arc::from(request_id),
             sender: self.sender.clone(),
             finished: Arc::new(AtomicBool::new(false)),
-            activation: Arc::new(AtomicU8::new(TRACE_UNKNOWN)),
+            activation: Arc::new(AtomicU8::new(activation)),
         }
     }
 }
@@ -42,7 +54,7 @@ impl CursorTraceService {
 #[derive(Clone)]
 pub struct CursorTraceRecorder {
     request_id: Arc<str>,
-    sender: mpsc::Sender<TraceEvent>,
+    sender: Option<mpsc::Sender<TraceEvent>>,
     finished: Arc<AtomicBool>,
     activation: Arc<AtomicU8>,
 }
@@ -52,7 +64,17 @@ impl CursorTraceRecorder {
         &self.request_id
     }
 
+    /// True when this recorder can never persist anything: either the service
+    /// is disabled (lite mode) or the trace worker already answered that
+    /// detailed logging is off. Callers use this to skip building payloads.
+    pub fn is_disabled(&self) -> bool {
+        self.sender.is_none() || self.activation.load(Ordering::Acquire) == TRACE_DISABLED
+    }
+
     pub fn begin(&self, conversation_id: Option<&str>, route: &str, model_id: Option<&str>) {
+        if self.is_disabled() {
+            return;
+        }
         self.send_control(TraceEvent::Begin {
             request_id: self.request_id.to_string(),
             activation: self.activation.clone(),
@@ -63,6 +85,9 @@ impl CursorTraceRecorder {
     }
 
     pub fn resume(&self) {
+        if self.is_disabled() {
+            return;
+        }
         self.send_control(TraceEvent::Resume {
             request_id: self.request_id.to_string(),
             activation: self.activation.clone(),
@@ -70,7 +95,10 @@ impl CursorTraceRecorder {
     }
 
     pub fn request(&self, artifact_type: &str, data: Bytes, metadata: serde_json::Value) {
-        self.send(TraceEvent::Request {
+        if self.is_disabled() {
+            return;
+        }
+        self.send_control(TraceEvent::Request {
             request_id: self.request_id.to_string(),
             artifact_type: artifact_type.to_owned(),
             data,
@@ -85,7 +113,10 @@ impl CursorTraceRecorder {
         data: &[u8],
         metadata: serde_json::Value,
     ) {
-        self.send(TraceEvent::Artifact {
+        if self.is_disabled() {
+            return;
+        }
+        self.send_control(TraceEvent::Artifact {
             request_id: self.request_id.to_string(),
             artifact_type: artifact_type.to_owned(),
             source: source.to_owned(),
@@ -101,7 +132,10 @@ impl CursorTraceRecorder {
         blob_id: &BlobId,
         metadata: serde_json::Value,
     ) {
-        self.send(TraceEvent::LinkedBlob {
+        if self.is_disabled() {
+            return;
+        }
+        self.send_control(TraceEvent::LinkedBlob {
             request_id: self.request_id.to_string(),
             artifact_type: artifact_type.to_owned(),
             source: source.to_owned(),
@@ -111,17 +145,20 @@ impl CursorTraceRecorder {
     }
 
     pub fn response_started(&self, status: u16) {
-        self.send(TraceEvent::ResponseStarted {
+        if self.is_disabled() {
+            return;
+        }
+        self.send_control(TraceEvent::ResponseStarted {
             request_id: self.request_id.to_string(),
             status,
         });
     }
 
     pub fn response_chunk(&self, source: &str, data: Bytes) {
-        if self.finished.load(Ordering::Acquire) {
+        if self.finished.load(Ordering::Acquire) || self.is_disabled() {
             return;
         }
-        self.send(TraceEvent::ResponseChunk {
+        self.send_control(TraceEvent::ResponseChunk {
             request_id: self.request_id.to_string(),
             source: source.to_owned(),
             data,
@@ -132,26 +169,54 @@ impl CursorTraceRecorder {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
+        if self.sender.is_none() {
+            return;
+        }
+        // Finish is control traffic: it must reach the worker even after the
+        // trace was marked disabled so the worker can drop its per-request state.
         self.send_control(TraceEvent::Finish {
             request_id: self.request_id.to_string(),
             error: error.map(str::to_owned),
         });
     }
 
-    fn send(&self, event: TraceEvent) {
-        if self.activation.load(Ordering::Acquire) == TRACE_DISABLED {
-            return;
-        }
-        self.send_control(event);
-    }
-
     fn send_control(&self, event: TraceEvent) {
-        if let Err(error) = self.sender.try_send(event) {
+        let Some(sender) = &self.sender else {
+            return;
+        };
+        if let Err(error) = sender.try_send(event) {
             tracing::warn!(
                 request_id = %self.request_id,
                 %error,
                 "dropping Cursor trace event"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lite_service_records_nothing_and_skips_the_worker() {
+        let store = Store::connect_lite().await.unwrap();
+        let service = CursorTraceService::new(store.clone());
+        let recorder = service.recorder("request-1");
+        assert!(recorder.is_disabled());
+        recorder.begin(Some("conversation"), "local_byok", Some("model"));
+        recorder.request(
+            "bidi_request",
+            Bytes::from_static(b"{}"),
+            serde_json::json!({}),
+        );
+        recorder.artifact("bidi_request", "client", b"payload", serde_json::json!({}));
+        recorder.response_chunk("byok_server", Bytes::from_static(b"data"));
+        recorder.finish(None);
+        let traces: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cursor_run_traces")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(traces, 0);
     }
 }

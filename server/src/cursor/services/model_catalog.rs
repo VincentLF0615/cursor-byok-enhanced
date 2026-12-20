@@ -364,9 +364,14 @@ impl CatalogCache {
 
     fn managed(key: &'static str) -> Self {
         // 不在构造时创建目录：默认（仅本地目录）模式从不写入缓存。
-        let file = crate::config::managed_data_dir()
-            .ok()
-            .map(|dir| dir.join("model-catalog").join(format!("{key}.bin")));
+        // 轻量模式只保留内存缓存，不向磁盘写官方目录快照。
+        let file = if crate::config::lite_mode() {
+            None
+        } else {
+            crate::config::managed_data_dir()
+                .ok()
+                .map(|dir| dir.join("model-catalog").join(format!("{key}.bin")))
+        };
         Self {
             key,
             file: file.clone(),

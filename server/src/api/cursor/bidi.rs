@@ -290,11 +290,13 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
     let message = match agent::AgentClientMessage::decode(payload.as_slice()) {
         Ok(message) => message,
         Err(error) => {
-            // 诊断用：解码失败时把原始报文落盘，便于对齐协议
-            let _ = std::fs::write(
-                std::env::temp_dir().join(format!("bidi-dump-{}.bin", request.append_seqno)),
-                &payload,
-            );
+            // 诊断用：解码失败时把原始报文落盘，便于对齐协议；轻量模式不落盘。
+            if !crate::config::lite_mode() {
+                let _ = std::fs::write(
+                    std::env::temp_dir().join(format!("bidi-dump-{}.bin", request.append_seqno)),
+                    &payload,
+                );
+            }
             return Err(error.into());
         }
     };

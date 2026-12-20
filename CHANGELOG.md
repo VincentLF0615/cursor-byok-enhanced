@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.47 — 2026-12-20
+
+- **轻量模式真正轻量化（`CURSOR_BRIDGE_RUN_MODE=lite`，默认模式不受影响）**：
+  - **诊断静默**：`init_diagnostics` 在轻量模式下使用 `off` 过滤器，不再格式化/输出任何 tracing 日志（stdout 的 `ready` / `catalogue` 事件保持不变）；`Store::connect_lite` 跳过迁移诊断输出与 `log_sqlite_state` 的十余条 PRAGMA 查询；官方目录缓存只保留内存副本（不写磁盘快照），Agent Review 统计与 bidi 解码失败转储不再落盘。
+  - **观测写入短路**：`CallRecorder` 在轻量模式下只保留每次模型调用的 `start` / `usage` / `finish` 记录（供 `latest_context_usage` 压缩估算锚点与取消状态使用），跳过请求体序列化、响应头/首字/首有效响应计时与响应分片缓冲；`CursorTraceService` 不启动 worker，recorder 初始即 DISABLED，trace 事件零分配。
+  - **单连接内存库**：`connect_lite()` 的连接池从 8 降为 1（固定连接，不回收），消除 shared-cache 表级锁导致的 `SQLITE_LOCKED`（不走 `busy_timeout`）并降低内存与调度开销；新增并发读写压力测试。
+- **请求体单次序列化（两模式通用）**：OpenAI Chat / Responses / Anthropic provider 只序列化一次请求 JSON，HTTP 请求与 telemetry 共用同一份字节，不再为记录字节数二次 `serde_json::to_string`；新增 `record_llm_request_bytes`。
+- **遥测写入失败降级（两模式通用）**：`CallRecorder` 所有存储写入失败改为 warn 后忽略，不再把观测失败传入模型流中断对话；分片缓冲失败后丢弃，避免无界增长。
+- **Cursor trace 关闭时零开销（两模式通用）**：`CursorTraceRecorder::is_disabled()` 在 trace 关闭时跳过负载拷贝、metadata 构造与每响应 `TraceStreamSink` 任务；bidi 处理器在 tracing INFO 关闭时跳过 `trace_metadata` 扫描。
+- **索引迁移**：新增 `0010_llm_calls_conversation_created`（`conversation_id, created_at_ms DESC`），支撑 `latest_context_usage`，避免 `llm_calls` 增长后的全表扫描。
+- **测试**：新增轻量模式 recorder / trace 服务 / 单连接并发读写测试，更新迁移版本断言；`cargo test -p cursor-server` 全量通过。
+- 版本号升至 0.2.47。
+
 ## 0.2.46 — 2026-12-20
 
 - **修复（issue #45 / #46：旧 Run 取消后带旧 run_id 的恢复请求重放 pending tool round，前台追问被忽略、无回复）**：

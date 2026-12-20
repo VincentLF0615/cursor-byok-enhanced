@@ -106,16 +106,36 @@ impl Store {
         detailed: bool,
     ) -> Result<()> {
         let body_json = serde_json::to_string(body)?;
+        self.record_llm_request_bytes(call_id, headers, body_json.as_bytes(), detailed)
+            .await
+    }
+
+    /// Records a request whose JSON body is already serialized for the HTTP
+    /// call, so telemetry never serializes the full history a second time.
+    pub async fn record_llm_request_bytes(
+        &self,
+        call_id: &str,
+        headers: &serde_json::Value,
+        body_json: &[u8],
+        detailed: bool,
+    ) -> Result<()> {
         let headers_json = detailed
             .then(|| serde_json::to_string(headers))
             .transpose()?;
+        let body_text = detailed
+            .then(|| {
+                std::str::from_utf8(body_json).map_err(|error| {
+                    crate::Error::Protocol(format!("request body is not UTF-8 JSON: {error}"))
+                })
+            })
+            .transpose()?;
         let _write = self.writes.lock().await;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if detailed {
+        if let Some(body_text) = body_text {
             sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
                 .bind(call_id)
                 .bind(headers_json)
-                .bind(&body_json)
+                .bind(body_text)
                 .bind(body_json.len() as i64)
                 .bind(call_id)
                 .execute(&mut *transaction)

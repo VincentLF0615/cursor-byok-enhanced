@@ -91,10 +91,12 @@ fn select_migrator(applied: &[AppliedMigration]) -> (Migrator, MigrationLineEndi
     (lf, MigrationLineEndings::Lf)
 }
 
-pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
+pub(super) async fn run(pool: &SqlitePool, database_path: &Path, quiet: bool) -> Result<()> {
     tracing::info!("running database migrations with diagnostics");
-    log_database_files(database_path);
-    log_sqlite_state(pool).await?;
+    if !quiet {
+        log_database_files(database_path);
+        log_sqlite_state(pool).await?;
+    }
 
     let applied = load_applied_migrations(pool).await?;
     let (migrator, line_endings) = select_migrator(&applied);
@@ -168,8 +170,10 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
             ..Migrator::DEFAULT
         };
         run_stage(&stage, prefix.run(pool)).await?;
-        log_database_files(database_path);
-        log_sqlite_state(pool).await?;
+        if !quiet {
+            log_database_files(database_path);
+            log_sqlite_state(pool).await?;
+        }
     }
 
     run_stage("final migration history validation", migrator.run(pool)).await?;
@@ -421,7 +425,7 @@ mod tests {
                     .await
                     .unwrap();
 
-            run(&pool, Path::new("line-ending-compatibility.db"))
+            run(&pool, Path::new("line-ending-compatibility.db"), false)
                 .await
                 .unwrap();
 
@@ -456,7 +460,7 @@ mod tests {
             .unwrap();
 
             assert_eq!(checksum_after, checksum_before);
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
             assert_eq!(checkpoint_table_exists, 1);
             assert_eq!(argument_error_column_exists, 1);
         }

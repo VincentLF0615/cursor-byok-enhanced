@@ -172,7 +172,7 @@ struct TraceStreamSink {
 
 impl TraceStreamSink {
     fn new(trace: Option<CursorTraceRecorder>, source: &'static str) -> Self {
-        let Some(trace) = trace else {
+        let Some(trace) = trace.filter(|trace| !trace.is_disabled()) else {
             return Self { sender: None };
         };
         let (sender, mut receiver) = mpsc::unbounded_channel();

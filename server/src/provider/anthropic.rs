@@ -87,15 +87,21 @@ impl Provider for AnthropicProvider {
                 &config,
                 &[("content-type", "application/json"), ("anthropic-version", "2023-06-01")],
             );
+            let body_bytes = serde_json::to_vec(&body)?;
             if let Some(recorder) = &recorder {
-                recorder.request(request_headers.clone(), &body).await?;
+                recorder.request_json(request_headers, &body_bytes).await?;
+            }
+            let mut request = client.post(&config.request_url)
+                .header("x-api-key", &config.api_key).header("anthropic-version", "2023-06-01")
+                .headers(config.custom_headers.clone());
+            // Match reqwest's `.json()`: only add Content-Type when the
+            // configured headers did not set one.
+            if !config.custom_headers.contains_key(reqwest::header::CONTENT_TYPE) {
+                request = request.header(reqwest::header::CONTENT_TYPE, "application/json");
             }
             let attempt = send_once(
                 "Anthropic",
-                || client.post(&config.request_url)
-                    .header("x-api-key", &config.api_key).header("anthropic-version", "2023-06-01")
-                    .headers(config.custom_headers.clone())
-                    .json(&body),
+                || request.body(body_bytes),
                 &cancellation,
                 recorder.as_ref(),
             ).await?;

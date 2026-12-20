@@ -27,6 +27,19 @@ pub fn subagent_sync() -> bool {
     *SUBAGENT_SYNC.get().unwrap_or(&false)
 }
 
+/// Set from `CURSOR_BRIDGE_RUN_MODE=lite` by the headless bridge binary.
+/// Store-backed behavior keys off `Store::is_lite()`; this process flag covers
+/// the few optional disk caches and diagnostic dumps that have no store handle.
+static LITE_MODE: OnceLock<bool> = OnceLock::new();
+
+pub fn set_lite_mode(lite: bool) {
+    let _ = LITE_MODE.set(lite);
+}
+
+pub fn lite_mode() -> bool {
+    *LITE_MODE.get().unwrap_or(&false)
+}
+
 pub fn managed_data_dir() -> Result<PathBuf> {
     let data_dir = match env::var_os("CURSOR_BYOK_DATA_DIR") {
         Some(path) => {

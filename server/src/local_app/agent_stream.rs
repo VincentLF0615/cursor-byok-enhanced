@@ -290,7 +290,11 @@ async fn feed_local(
     } else {
         trace.resume();
     }
-    let metadata = decoded.trace_metadata();
+    let metadata = if trace.is_disabled() && !tracing::enabled!(tracing::Level::INFO) {
+        serde_json::Value::Null
+    } else {
+        decoded.trace_metadata()
+    };
     let message_type = metadata
         .get("message_type")
         .and_then(serde_json::Value::as_str)

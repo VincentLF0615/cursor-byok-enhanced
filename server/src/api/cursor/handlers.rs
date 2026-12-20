@@ -486,7 +486,12 @@ async fn bidi_handler(
     };
     let first_model = decoded.model_id().map(str::to_owned);
     let conversation_id = decoded.conversation_id().map(str::to_owned);
-    let trace_metadata = decoded.trace_metadata();
+    let trace = registry.trace(&decoded.request_id);
+    let trace_metadata = if trace.is_disabled() && !tracing::enabled!(tracing::Level::INFO) {
+        serde_json::Value::Null
+    } else {
+        decoded.trace_metadata()
+    };
     tracing::info!(
         request_id = %decoded.request_id,
         conversation_id = conversation_id.as_deref().unwrap_or(""),
@@ -524,7 +529,6 @@ async fn bidi_handler(
             .unwrap_or(0),
         "bidi append received"
     );
-    let trace = registry.trace(&decoded.request_id);
     let local = if let Some(model_id) = decoded.model_id() {
         // 插件模型 ID 只在本地有意义,永远不转发到 Cursor 官方上游。
         if is_local_model(&registry, model_id).await? {

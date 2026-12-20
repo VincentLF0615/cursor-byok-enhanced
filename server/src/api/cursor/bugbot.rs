@@ -1276,6 +1276,10 @@ impl ReviewStatsReport {
 /// Writes the report next to `bridge.db`. Failure is best-effort: a missing
 /// stats file must never fail the review itself.
 fn write_review_stats(report: &ReviewStatsReport) {
+    // 轻量模式不落任何诊断文件。
+    if crate::config::lite_mode() {
+        return;
+    }
     let Ok(dir) = crate::config::managed_data_dir() else {
         return;
     };

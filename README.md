@@ -12,7 +12,7 @@
 
 同时，它也是 `magpie-agent-cursor-bridge-enhanced` 插件的**底层引擎**：插件固定引用本仓库的引擎版本，直接克隆源码并构建 `cursor-magpie-bridge`，不再对上游打补丁。两个仓库是**独立项目 + 下游消费者**的关系，本仓库不依赖插件即可使用。
 
-当前同步基线：上游 `v1.0.1`（`2068ab2`），归档 HEAD `31e9f5c`；增强引擎版本 **0.2.46**（桌面端 1.0.6；插件 0.2.99 固定 `engine-0.2.46`）。
+当前同步基线：上游 `v1.0.1`（`2068ab2`），归档 HEAD `31e9f5c`；增强引擎版本 **0.2.47**（桌面端 1.0.6；插件 0.3.0 固定 `engine-0.2.47`）。
 
 ## 二、独立运行与下游消费
 
@@ -39,7 +39,7 @@ Cursor / Grok Build（Cursor）
         │ BidiAppend / RunSSE（HTTPS，经本机代理）
         ▼
 magpie-agent-cursor-bridge-enhanced（Node 插件）
-        │ 固定引用本仓库的 engine-0.2.46，直接克隆源码构建
+        │ 固定引用本仓库的 engine-0.2.47，直接克隆源码构建
         │ connection.json + CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* 环境
         ▼
 cursor-magpie-bridge（本仓库的无头入口）
@@ -73,7 +73,7 @@ Magpie 网关 → 模型服务商
 | 7 | 模型目录 / Statsig | 未登录 Cursor 时上游 Statsig 401；模型菜单混入订阅模型；Auto 视图不可控 | `LocalCatalogOnly` 只发布本地目录并隐藏 Auto；可选合并官方目录；djb2 修正为 `hash*31+charCode` 十进制；合并失败降级本地目录 |
 | 8 | MCP 大目录 | 子代理携带数百个 MCP 工具时，固定 request-context 超出预算 | 子代理目录超过约 8000 tokens 时改用紧凑渲染（去 schema，引导 `GetMcpTools` 按需取参）；投影层只保留最新一份 request-context |
 | 9 | Linux 无 root 信任 | 上游只认系统锚点，Linux 安装需要 root | 同时接受 Cursor `argv.json` 与安装器写入的 NSS 指纹；vendored OpenSSL 支持交叉编译 |
-| 10 | 轻量模式 | `bridge.db` 持续增长，磁盘敏感场景需要“只转发” | SQLite 全内存（shared-cache），端口从 `CURSOR_BRIDGE_PROXY_PORT` 复用；不写任何磁盘会话 |
+| 10 | 轻量模式 | `bridge.db` 持续增长，磁盘敏感场景需要“只转发” | 单连接内存 SQLite + 关闭 tracing / 观测明细 / trace，只保留核心转发与压缩锚点；端口从 `CURSOR_BRIDGE_PROXY_PORT` 复用；不写任何磁盘会话 |
 
 ## 四、快速开始
 
@@ -152,7 +152,7 @@ export CURSOR_BYOK_DATA_DIR="$HOME/.local/share/cursor-byok-enhanced"
 | 变量 | 取值 | 作用 |
 |---|---|---|
 | `CURSOR_BYOK_DATA_DIR` | 绝对路径，**必填** | CA、`bridge.db`、规则等数据的根目录；拒绝相对路径 |
-| `CURSOR_BRIDGE_RUN_MODE` | `lite` | 轻量模式：SQLite 内存库，不创建/写入 `bridge.db` |
+| `CURSOR_BRIDGE_RUN_MODE` | `lite` | 轻量模式：单连接 SQLite 内存库，不创建/写入 `bridge.db`；关闭 tracing 日志与观测明细（llm_calls 仅保留 start/usage/finish 最小记录，不采集 Cursor trace） |
 | `CURSOR_BRIDGE_PROXY_PORT` | 端口号 | 轻量模式下复用上次代理端口；端口占用时回退随机端口 |
 | `CURSOR_BRIDGE_SUBAGENT_MODE` | `sync` | 强制 Task 子代理同步执行（`run_in_background=false`） |
 | `CURSOR_BRIDGE_OFFICIAL_MODELS` | `1` | 关闭 `LocalCatalogOnly`，合并 Cursor 官方目录与 Magpie 目录；官方模型请求原样转发上游 |
