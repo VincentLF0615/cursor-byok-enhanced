@@ -21,7 +21,9 @@ use crate::{
     Error, Result,
 };
 
-use super::{break_messages, context, insert_messages, model};
+use super::{
+    action_type_name, break_messages, context, insert_messages, model, runtime_action_name,
+};
 
 struct ActionProjection {
     mode: i32,
@@ -32,6 +34,28 @@ struct ActionProjection {
     starts_turn: bool,
     compacting: bool,
     background_completion: bool,
+    /// Precompiled runtime message for actions that do not carry a user turn
+    /// template (system context injection).
+    precompiled: Option<CanonicalMessage>,
+    /// Additional runtime user messages for subscription notifications.
+    extra_turn_users: Vec<pb::UserMessage>,
+}
+
+impl ActionProjection {
+    fn resume(mode: i32) -> Self {
+        Self {
+            mode,
+            turn_user: None,
+            action_context: String::new(),
+            event_id: None,
+            input_id: None,
+            starts_turn: false,
+            compacting: false,
+            background_completion: false,
+            precompiled: None,
+            extra_turn_users: Vec::new(),
+        }
+    }
 }
 
 pub struct CursorRunContext {
@@ -181,6 +205,8 @@ pub(crate) async fn prepare(
         starts_turn,
         compacting,
         background_completion,
+        precompiled,
+        extra_turn_users,
     } = action(request, |tool_call_id| {
         checkpoint.subagent_id_for_tool_call(tool_call_id)
     })?;
@@ -315,6 +341,12 @@ pub(crate) async fn prepare(
     };
     let mut initial_messages = if compacting {
         Vec::new()
+    } else if let Some(message) = precompiled {
+        let message = existing_runtime.unwrap_or(message);
+        request_context_message
+            .into_iter()
+            .chain(std::iter::once(message))
+            .collect()
     } else {
         match (turn_user.clone(), event_id) {
             (Some(mut user), Some(event_id)) if background_completion => {
@@ -354,10 +386,26 @@ pub(crate) async fn prepare(
                         .await?
                     }
                 };
-                request_context_message
+                let mut messages: Vec<CanonicalMessage> = request_context_message
                     .into_iter()
                     .chain(std::iter::once(runtime))
-                    .collect()
+                    .collect();
+                for extra in &extra_turn_users {
+                    let extra_event = format!("subscription-notification:{}", extra.message_id);
+                    messages.push(
+                        break_messages::compile(
+                            extra_event,
+                            checkpoint_mode,
+                            extra,
+                            &request_context,
+                            "",
+                            compiler,
+                            blob_sync,
+                        )
+                        .await?,
+                    );
+                }
+                messages
             }
             (None, None) => Vec::new(),
             _ => {
@@ -371,7 +419,7 @@ pub(crate) async fn prepare(
         .match_checkpoint_prefix(&conversation_id, base_checkpoint_id, &initial_messages)
         .await?;
     initial_messages.drain(..reused);
-    let action = if compacting {
+    let run_action = if compacting {
         RunAction::Compact
     } else if starts_turn {
         RunAction::Start
@@ -393,6 +441,41 @@ pub(crate) async fn prepare(
         };
         RunAction::Resume { pending_tool_round }
     };
+    let action_name = request
+        .action
+        .as_ref()
+        .and_then(|action| action.action.as_ref())
+        .map(action_type_name)
+        .unwrap_or("none");
+    let pending_tool_calls = request
+        .conversation_state
+        .as_ref()
+        .map_or(0, |state| state.pending_tool_calls.len());
+    tracing::info!(
+        conversation_id = %conversation_id,
+        request_id,
+        action = action_name,
+        starts_turn,
+        compacting,
+        background_completion,
+        pending_tool_calls,
+        resume_with_pending_tools = matches!(
+            &run_action,
+            RunAction::Resume {
+                pending_tool_round: Some(_)
+            }
+        ),
+        "classified Cursor RunRequest action"
+    );
+    if pending_tool_calls > 0 && !matches!(&run_action, RunAction::Resume { .. }) {
+        tracing::info!(
+            conversation_id = %conversation_id,
+            request_id,
+            action = action_name,
+            pending_tool_calls,
+            "ignoring pending tool calls from conversation state for non-resume action"
+        );
+    }
     let exec = exec_context(
         request,
         &request_context,
@@ -411,7 +494,7 @@ pub(crate) async fn prepare(
             model,
             prompt,
             initial_messages,
-            action,
+            action: run_action,
             base_checkpoint_id,
             request_context_override,
         },
@@ -490,16 +573,7 @@ fn action(
         .as_ref()
         .and_then(|action| action.action.as_ref())
     else {
-        return Ok(ActionProjection {
-            mode,
-            turn_user: None,
-            action_context: String::new(),
-            event_id: None,
-            input_id: None,
-            starts_turn: false,
-            compacting: false,
-            background_completion: false,
-        });
+        return Ok(ActionProjection::resume(mode));
     };
     match action {
         pb::conversation_action::Action::UserMessageAction(action) => {
@@ -525,13 +599,15 @@ fn action(
             if user.text.trim() == "/summarize" {
                 return Ok(ActionProjection {
                     mode,
-                    turn_user: Some(user.clone()),
+                    turn_user: Some(user),
                     action_context: String::new(),
                     event_id: None,
                     input_id: None,
                     starts_turn: false,
                     compacting: true,
                     background_completion: false,
+                    precompiled: None,
+                    extra_turn_users: Vec::new(),
                 });
             }
             let mut context = action
@@ -550,13 +626,142 @@ fn action(
             let input_id = format!("cursor:user:{}", user.message_id);
             Ok(ActionProjection {
                 mode,
-                turn_user: Some(user.clone()),
+                turn_user: Some(user),
                 action_context: context.join("\n\n"),
                 event_id: None,
                 input_id: Some(input_id),
                 starts_turn: true,
                 compacting: false,
                 background_completion: false,
+                precompiled: None,
+                extra_turn_users: Vec::new(),
+            })
+        }
+        pb::conversation_action::Action::StartPlanAction(action) => {
+            let mut user = action.user_message.clone().ok_or_else(|| {
+                Error::Protocol("Cursor start plan action has no UserMessage".into())
+            })?;
+            let mode = if user.mode == pb::AgentMode::Unspecified as i32 {
+                conversation_mode.unwrap_or(user.mode)
+            } else {
+                user.mode
+            };
+            if user.message_id.is_empty() {
+                user.message_id =
+                    format!("local:{}", BlobId::digest(user.text.as_bytes()).to_base64());
+            }
+            let input_id = format!("cursor:user:{}", user.message_id);
+            Ok(ActionProjection {
+                mode,
+                turn_user: Some(user),
+                action_context: String::new(),
+                event_id: None,
+                input_id: Some(input_id),
+                starts_turn: true,
+                compacting: false,
+                background_completion: false,
+                precompiled: None,
+                extra_turn_users: Vec::new(),
+            })
+        }
+        pb::conversation_action::Action::InjectContextAction(action) => {
+            if action.injection_id.is_empty() {
+                return Err(Error::Protocol(
+                    "InjectContextAction has no injection_id".into(),
+                ));
+            }
+            let event_id = format!("inject-context:{}", action.injection_id);
+            match action.payload.as_ref() {
+                Some(pb::inject_context_action::Payload::UserContext(context)) => {
+                    let user = context.user_message.clone().ok_or_else(|| {
+                        Error::Protocol("InjectContextAction UserContext has no UserMessage".into())
+                    })?;
+                    if user.message_id.is_empty() {
+                        return Err(Error::Protocol(
+                            "InjectContextAction UserMessage has no message_id".into(),
+                        ));
+                    }
+                    let mode = if user.mode == pb::AgentMode::Unspecified as i32 {
+                        conversation_mode.unwrap_or(user.mode)
+                    } else {
+                        user.mode
+                    };
+                    Ok(ActionProjection {
+                        mode,
+                        turn_user: Some(user),
+                        action_context: String::new(),
+                        event_id: Some(event_id),
+                        input_id: None,
+                        starts_turn: true,
+                        compacting: false,
+                        background_completion: false,
+                        precompiled: None,
+                        extra_turn_users: Vec::new(),
+                    })
+                }
+                Some(pb::inject_context_action::Payload::SystemContext(context)) => {
+                    let message = CanonicalMessage {
+                        message_id: format!("runtime:{event_id}"),
+                        role: Role::User,
+                        origin: Origin::Runtime,
+                        content: MessageContent::Parts {
+                            parts: vec![ContentPart::Text {
+                                text: format!(
+                                    "<system_context_injection>\n<producer>{}</producer>\n{}\n</system_context_injection>",
+                                    context.producer, context.content
+                                ),
+                            }],
+                        },
+                        runtime_event_id: Some(event_id.clone()),
+                    };
+                    Ok(ActionProjection {
+                        mode,
+                        turn_user: None,
+                        action_context: String::new(),
+                        event_id: Some(event_id),
+                        input_id: None,
+                        starts_turn: true,
+                        compacting: false,
+                        background_completion: false,
+                        precompiled: Some(message),
+                        extra_turn_users: Vec::new(),
+                    })
+                }
+                None => Err(Error::Protocol("InjectContextAction has no payload".into())),
+            }
+        }
+        pb::conversation_action::Action::SubscriptionNotificationAction(action) => {
+            if action.notifications.is_empty() {
+                return Err(Error::Protocol(
+                    "SubscriptionNotificationAction has no notifications".into(),
+                ));
+            }
+            let mut users = action.notifications.clone();
+            for user in &mut users {
+                if user.message_id.is_empty() {
+                    user.message_id =
+                        format!("local:{}", BlobId::digest(user.text.as_bytes()).to_base64());
+                }
+            }
+            let mut primary = users.remove(0);
+            let mode = if primary.mode == pb::AgentMode::Unspecified as i32 {
+                conversation_mode.unwrap_or(primary.mode)
+            } else {
+                primary.mode
+            };
+            primary.mode = mode;
+            let input_id = format!("cursor:user:{}", primary.message_id);
+            Ok(ActionProjection {
+                mode,
+                turn_user: Some(primary),
+                action_context: String::new(),
+                event_id: None,
+                input_id: Some(input_id),
+                starts_turn: true,
+                compacting: false,
+                background_completion: false,
+                precompiled: None,
+                extra_turn_users: users,
             })
         }
         pb::conversation_action::Action::BackgroundTaskCompletionAction(action) => {
@@ -571,6 +776,8 @@ fn action(
                 starts_turn: true,
                 compacting: false,
                 background_completion: true,
+                precompiled: None,
+                extra_turn_users: Vec::new(),
             })
         }
         pb::conversation_action::Action::ExecutePlanAction(action) => execute_plan(action),
@@ -583,17 +790,29 @@ fn action(
             starts_turn: false,
             compacting: true,
             background_completion: false,
+            precompiled: None,
+            extra_turn_users: Vec::new(),
         }),
-        _ => Ok(ActionProjection {
-            mode,
-            turn_user: None,
-            action_context: String::new(),
-            event_id: None,
-            input_id: None,
-            starts_turn: false,
-            compacting: false,
-            background_completion: false,
-        }),
+        pb::conversation_action::Action::ResumeAction(_)
+        | pb::conversation_action::Action::GoalContinuationAction(_) => {
+            Ok(ActionProjection::resume(mode))
+        }
+        pb::conversation_action::Action::CancelAction(_)
+        | pb::conversation_action::Action::CancelSubagentAction(_) => {
+            Err(Error::Protocol(format!(
+                "Cursor RunRequest action {} must be handled as a runtime action",
+                runtime_action_name(action)
+            )))
+        }
+        pb::conversation_action::Action::ShellCommandAction(_)
+        | pb::conversation_action::Action::BackgroundShellAction(_)
+        | pb::conversation_action::Action::BackgroundSubagentAction(_)
+        | pb::conversation_action::Action::AsyncAskQuestionCompletionAction(_) => {
+            Err(Error::Protocol(format!(
+                "unsupported Cursor RunRequest action: {}",
+                runtime_action_name(action)
+            )))
+        }
     }
 }
 
@@ -642,6 +861,8 @@ fn execute_plan(action: &pb::ExecutePlanAction) -> Result<ActionProjection> {
         starts_turn: true,
         compacting: false,
         background_completion: false,
+        precompiled: None,
+        extra_turn_users: Vec::new(),
     })
 }
 

@@ -76,7 +76,16 @@ pub(super) async fn execute(
     let mut pending_insertions = insertions;
     while remaining > 0 {
         let command = tokio::select! {
-            _ = cancellation.cancelled() => return Err(RunOutcome::Cancelled),
+            _ = cancellation.cancelled() => {
+                tracing::info!(
+                    round_id = %round_id,
+                    run_id = %prepared.run_id,
+                    remaining,
+                    completed = completed_call_ids.len(),
+                    "tool round cancelled while waiting for tool results"
+                );
+                return Err(RunOutcome::Cancelled);
+            }
             command = client.commands.recv() => command,
         };
         match command {
@@ -130,6 +139,15 @@ pub(super) async fn execute(
                 }
             }
             Some(RunCommand::BreakMessages(messages)) => {
+                tracing::info!(
+                    round_id = %round_id,
+                    run_id = %prepared.run_id,
+                    event_id = %messages.event_id,
+                    messages = messages.messages.len(),
+                    remaining,
+                    completed = completed_call_ids.len(),
+                    "breaking tool round for newer user message"
+                );
                 for call in calls
                     .iter()
                     .filter(|call| !completed_call_ids.contains(&call.call_id))
@@ -196,7 +214,15 @@ pub(super) async fn execute(
                 return Ok(checkpoint);
             }
             Some(RunCommand::InsertMessages(insertion)) => pending_insertions.push(insertion),
-            Some(RunCommand::Cancel) => return Err(RunOutcome::Cancelled),
+            Some(RunCommand::Cancel) => {
+                tracing::info!(
+                    round_id = %round_id,
+                    run_id = %prepared.run_id,
+                    remaining,
+                    "tool round cancelled by run command"
+                );
+                return Err(RunOutcome::Cancelled);
+            }
             None => return Err(client_failure()),
         }
     }

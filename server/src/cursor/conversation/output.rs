@@ -460,6 +460,17 @@ impl ConversationOutput {
                             .iter()
                             .map(|call| call.call_id.clone())
                             .collect();
+                        tracing::info!(
+                            request_id = self.handle.request_id(),
+                            round_id = %round_id,
+                            calls = round_calls.len(),
+                            tool_call_ids = round_calls
+                                .iter()
+                                .map(|call| call.call_id.as_str())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            "dispatching tool round to client transport"
+                        );
                         // Runtime actions are deliberately prioritized over core events. An
                         // injection can therefore be observed before the already-queued
                         // ToolRoundStarted event reaches this session. In that case the
@@ -468,6 +479,12 @@ impl ConversationOutput {
                         if interrupted_rounds.contains(&round_id)
                             || !self.pending_injections.is_empty()
                         {
+                            tracing::info!(
+                                request_id = self.handle.request_id(),
+                                round_id = %round_id,
+                                pending_injections = self.pending_injections.len(),
+                                "detaching tool round without dispatch because a newer message is pending"
+                            );
                             interrupted_rounds.insert(round_id.clone());
                             interrupted_tool_calls.extend(active_tool_calls.iter().cloned());
                             continue;
@@ -524,6 +541,21 @@ impl ConversationOutput {
                                 .strip_prefix("inject-context:")
                                 .unwrap_or(event_id.as_str());
                             if let Some(pending) = self.pending_injections.remove(injection_id) {
+                                tracing::info!(
+                                    request_id = self.handle.request_id(),
+                                    origin_request_id = pending
+                                        .origin
+                                        .as_ref()
+                                        .map(|origin| origin.request_id())
+                                        .unwrap_or(""),
+                                    %injection_id,
+                                    user_message_id = pending
+                                        .user_message
+                                        .as_ref()
+                                        .map(|message| message.message_id.as_str())
+                                        .unwrap_or(""),
+                                    "runtime message delivered to active run"
+                                );
                                 let delivered_at_ms = crate::cursor::tools::runtime::now_ms()
                                     .min(i64::MAX as u64)
                                     as i64;
@@ -1081,6 +1113,14 @@ impl ConversationOutput {
     ) -> Result<()> {
         let delivery_batch_id = injection_id.clone();
         self.injection_ids.insert(injection_id.clone());
+        let has_user_message = user_message.is_some();
+        tracing::info!(
+            request_id = self.handle.request_id(),
+            origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or(""),
+            injection_id = %injection_id,
+            has_user_message,
+            "queueing runtime message for active run delivery"
+        );
         self.pending_injections.insert(
             injection_id.clone(),
             PendingInjection {
@@ -1109,8 +1149,10 @@ impl ConversationOutput {
             .ok_or_else(|| Error::Protocol("runtime message has no event identity".into()))?;
         let registry = self.registry.clone();
         let conversation_id = ConversationId::new(&self.context.exec.conversation_id);
+        let request_id = self.handle.request_id().to_owned();
+        let event_id_for_log = event_id.clone();
         tokio::spawn(async move {
-            let _ = registry
+            let result = registry
                 .deliver(
                     &conversation_id,
                     CompiledMessages {
@@ -1121,6 +1163,13 @@ impl ConversationOutput {
                     },
                 )
                 .await;
+            tracing::info!(
+                request_id = %request_id,
+                conversation_id = %conversation_id,
+                event_id = %event_id_for_log,
+                ?result,
+                "runtime message delivery finished"
+            );
         });
         Ok(())
     }

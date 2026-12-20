@@ -494,6 +494,34 @@ async fn bidi_handler(
             .get("action_type")
             .and_then(|value| value.as_str())
             .unwrap_or("none"),
+        request_run_id = trace_metadata
+            .get("request_run_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or(""),
+        injection_id = trace_metadata
+            .get("injection_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or(""),
+        expected_run_id = trace_metadata
+            .get("expected_run_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or(""),
+        user_message_id = trace_metadata
+            .get("user_message_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or(""),
+        pending_tool_calls = trace_metadata
+            .get("pending_tool_calls")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        turns = trace_metadata
+            .get("turn_count")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        root_messages = trace_metadata
+            .get("root_message_count")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
         "bidi append received"
     );
     let trace = registry.trace(&decoded.request_id);

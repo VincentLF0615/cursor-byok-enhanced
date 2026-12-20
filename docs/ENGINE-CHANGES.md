@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.45**，对应插件 `0.2.98`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.46**，对应插件 `0.2.99`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -172,6 +172,23 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - 无模型首帧的 HTTP/2 bidi 流此前在 peek 循环等待模型直到请求体结束（永不返回响应头、无日志）。现在首个无模型帧后最多等待 `model_peek_timeout`（默认 500ms，`TransportRegistry::set_model_peek_timeout` 可调），超时按本地路由并返回响应；仍按首帧模型决定官方上游 / 本地。
 - `agent_stream` 接收 RunRequest / ConversationAction 时记录 `message_type / action / conversation_id / injection_id / expected_run_id / user_message_id`，与 HTTP/1.1 `bidi append received` 对齐。
 
+### 1.13 RunRequest 动作分类、取消路由与无正文诊断日志（issue #45 / #46 / #47）
+
+**现象**：0.2.98 后用户观察到旧 Run A 取消后，请求 B（`action="other"`、run_id 指向 A）恢复 pending tool round；前台追问已显示但无回复、messages 表无新 user 记录。随后点击 Stop 后该 Run 仍持续发起模型调用与工具轮次，未见取消记录。
+
+**根因**：`compile::action` 只识别 4 种动作（UserMessage / BackgroundTaskCompletion / ExecutePlan / Summarize），其余动作一律落入默认分支（`starts_turn=false` → `RunAction::Resume`），包括携带用户文本的 `InjectContextAction` / `StartPlanAction` / `SubscriptionNotificationAction` 与 `CancelAction`。追问放在 RunRequest 的 `InjectContextAction` 中时会被整体忽略并重放 conversation_state 中的旧 pending 工具轮；同时 `action_conversation` 仅支持 transport 绑定或 InjectContext `expected_run_id`，无绑定取消流被静默丢弃。`bidi::trace_metadata` 未映射其余动作，日志只显示 `action="other"`。
+
+**机制**：
+
+- `compile::action` 改为穷尽分类：`InjectContextAction`（User/System Context，事件 `inject-context:<id>`）、`StartPlanAction`、`SubscriptionNotificationAction` 作为新 turn 编译；仅 `ResumeAction` / 无 action / `GoalContinuationAction` 走 `RunAction::Resume` 并允许重放 `conversation_state.pending_tool_calls`；`CancelAction` / `CancelSubagentAction` 交由 runtime 作为取消动作处理；`ShellCommandAction` / `BackgroundShellAction` / `BackgroundSubagentAction` / `AsyncAskQuestionCompletionAction` 返回显式 Protocol 错误（`unsupported Cursor RunRequest action: ...`），不再静默重放旧工具。非 Resume 动作携带 `pending_tool_calls` 时记录 `ignoring pending tool calls from conversation state for non-resume action`。
+- runtime `RunRequest` 分支识别 `CancelAction` / `CancelSubagentAction` 并直接调用 `handle_conversation_action`（不启动新 Run、不调用模型），新请求流处理完后正常结束。
+- `action_conversation` 新增 request id / run id 别名兜底（`request_conversation` 映射）：取消等动作可从旧 request id 的新流定位到会话并转发到活跃 transport；完全无法归属的取消记录 `cancel action dropped: no conversation binding` 并丢弃，不误取消其它会话。
+- 取消原因日志覆盖：同 transport 新 generation 取代、跨 transport `activate` 接管、transport 断开、命令通道关闭、引擎关闭；取消动作全路径记录收到 / 解析来源 / 转发 / 应用到 run / 丢弃。
+- 运行结束后的迟到 `ExecClientMessage` 被忽略并记录 `ignoring exec client message for a run that is no longer running`，不会重新激活运行。
+- 无正文诊断日志：接收（`request_run_id`、精确 action 变体、`injection_id`、`expected_run_id`、`user_message_id`、`pending_tool_calls`、`turns`、`root_messages`）；排队/投递（`queueing runtime message for active run delivery`、`message delivery result`、`runtime message delivery finished`、`conversation has no active run; queueing message for next generation`、`taking queued messages for the next generation`、`runtime message delivered to active run`、`breaking active model cycle/tool round for newer message`）；模型上下文（每轮 `model context prepared`：角色计数、最近 6 条消息 ID、`trailing_user_message`、`continue_tail`；`initial runtime messages committed`）；工具轮派发（`dispatching tool round to client transport`：`request_id` / `round_id` / `tool_call_ids`）。
+
+**测试**：`server/tests/resume_and_cancel.rs` 覆盖 InjectContext/StartPlan 新 turn、未支持动作拒绝、RunRequest Cancel、别名取消恢复工具轮并忽略迟到结果、无绑定取消不误取消、跨 transport 追问打断恢复工具轮；既有测试全部通过。
+
 ## 2. 无头入口与生命周期
 
 ### 2.1 `cursor-magpie-bridge`
@@ -180,7 +197,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.45
+  --version          → 输出 0.2.46
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -200,7 +217,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.45`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.46`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 

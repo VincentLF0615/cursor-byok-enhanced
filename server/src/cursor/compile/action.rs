@@ -52,3 +52,49 @@ pub fn delivery(action: &pb::conversation_action::Action) -> MessageDelivery {
         | Action::ExecutePlanAction(_) => MessageDelivery::Ignore,
     }
 }
+
+/// Proto variant name used in diagnostics and protocol errors.
+pub fn runtime_action_name(action: &pb::conversation_action::Action) -> &'static str {
+    use pb::conversation_action::Action;
+
+    match action {
+        Action::UserMessageAction(_) => "UserMessageAction",
+        Action::ResumeAction(_) => "ResumeAction",
+        Action::CancelAction(_) => "CancelAction",
+        Action::SummarizeAction(_) => "SummarizeAction",
+        Action::ShellCommandAction(_) => "ShellCommandAction",
+        Action::StartPlanAction(_) => "StartPlanAction",
+        Action::ExecutePlanAction(_) => "ExecutePlanAction",
+        Action::AsyncAskQuestionCompletionAction(_) => "AsyncAskQuestionCompletionAction",
+        Action::CancelSubagentAction(_) => "CancelSubagentAction",
+        Action::BackgroundTaskCompletionAction(_) => "BackgroundTaskCompletionAction",
+        Action::BackgroundShellAction(_) => "BackgroundShellAction",
+        Action::BackgroundSubagentAction(_) => "BackgroundSubagentAction",
+        Action::SubscriptionNotificationAction(_) => "SubscriptionNotificationAction",
+        Action::GoalContinuationAction(_) => "GoalContinuationAction",
+        Action::InjectContextAction(_) => "InjectContextAction",
+    }
+}
+
+/// Snake-case variant name for structured logs and trace metadata.
+pub fn action_type_name(action: &pb::conversation_action::Action) -> &'static str {
+    use pb::conversation_action::Action;
+
+    match action {
+        Action::UserMessageAction(_) => "user_message",
+        Action::ResumeAction(_) => "resume",
+        Action::CancelAction(_) => "cancel",
+        Action::SummarizeAction(_) => "summarize",
+        Action::ShellCommandAction(_) => "shell_command",
+        Action::StartPlanAction(_) => "start_plan",
+        Action::ExecutePlanAction(_) => "execute_plan",
+        Action::AsyncAskQuestionCompletionAction(_) => "async_ask_question_completion",
+        Action::CancelSubagentAction(_) => "cancel_subagent",
+        Action::BackgroundTaskCompletionAction(_) => "background_task_completion",
+        Action::BackgroundShellAction(_) => "background_shell",
+        Action::BackgroundSubagentAction(_) => "background_subagent",
+        Action::SubscriptionNotificationAction(_) => "subscription_notification",
+        Action::GoalContinuationAction(_) => "goal_continuation",
+        Action::InjectContextAction(_) => "inject_context",
+    }
+}

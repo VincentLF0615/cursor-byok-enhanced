@@ -357,6 +357,7 @@ impl ConversationRegistry {
         transport: TransportHandle,
         handle: RunHandle,
     ) {
+        let request_id = transport.request_id().to_owned();
         let previous = self.inner.current.lock().await.insert(
             conversation_id.clone(),
             ActiveRun {
@@ -369,6 +370,7 @@ impl ConversationRegistry {
             tracing::info!(
                 conversation_id = %conversation_id,
                 run_id = %run_id,
+                request_id,
                 previous_run_id = %previous.run_id,
                 previous_request_id = previous.transport.request_id(),
                 "cancelling previous active run for conversation"
@@ -393,6 +395,13 @@ impl ConversationRegistry {
             .get(conversation_id)
             .cloned();
         let Some(active) = active else {
+            tracing::info!(
+                conversation_id = %conversation_id,
+                event_id = %compiled.event_id,
+                delivery = ?compiled.delivery,
+                messages = compiled.messages.len(),
+                "conversation has no active run; queueing message for next generation"
+            );
             self.inner
                 .pending
                 .lock()
@@ -407,8 +416,19 @@ impl ConversationRegistry {
             .as_ref()
             .is_some_and(|target| target != &active.run_id)
         {
+            tracing::warn!(
+                conversation_id = %conversation_id,
+                active_run_id = %active.run_id,
+                request_id = active.transport.request_id(),
+                event_id = %compiled.event_id,
+                target_run_id = ?compiled.target_run_id,
+                "message delivery target does not match the active run"
+            );
             return CommandResult::StaleTarget;
         }
+        let event_id = compiled.event_id.clone();
+        let delivery = compiled.delivery;
+        let message_count = compiled.messages.len();
         let pending = compiled.clone();
         let result = match compiled.delivery {
             MessageDelivery::Ignore => CommandResult::Applied,
@@ -426,6 +446,15 @@ impl ConversationRegistry {
             }
         };
         if matches!(result, CommandResult::RunClosing | CommandResult::RunEnded) {
+            tracing::info!(
+                conversation_id = %conversation_id,
+                active_run_id = %active.run_id,
+                request_id = active.transport.request_id(),
+                %event_id,
+                ?delivery,
+                ?result,
+                "active run is closing; queueing message for next generation"
+            );
             self.inner
                 .pending
                 .lock()
@@ -434,6 +463,16 @@ impl ConversationRegistry {
                 .or_default()
                 .push(pending);
         }
+        tracing::info!(
+            conversation_id = %conversation_id,
+            active_run_id = %active.run_id,
+            request_id = active.transport.request_id(),
+            %event_id,
+            ?delivery,
+            messages = message_count,
+            ?result,
+            "message delivery result"
+        );
         result
     }
 
@@ -495,18 +534,33 @@ impl ConversationRegistry {
         &self,
         conversation_id: &ConversationId,
     ) -> Vec<CompiledMessages> {
-        self.inner
+        let pending: Vec<CompiledMessages> = self
+            .inner
             .pending
             .lock()
             .await
             .remove(conversation_id)
             .map(|mut pending| pending.drain().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !pending.is_empty() {
+            tracing::info!(
+                conversation_id = %conversation_id,
+                events = ?pending.iter().map(|message| message.event_id.as_str()).collect::<Vec<_>>(),
+                "taking queued messages for the next generation"
+            );
+        }
+        pending
     }
 
     pub async fn shutdown(&self) {
         let current = std::mem::take(&mut *self.inner.current.lock().await);
-        for active in current.into_values() {
+        for (conversation_id, active) in current.into_iter() {
+            tracing::info!(
+                %conversation_id,
+                run_id = %active.run_id,
+                request_id = active.transport.request_id(),
+                "cancelling active run because the engine is shutting down"
+            );
             active.handle.cancel();
         }
     }

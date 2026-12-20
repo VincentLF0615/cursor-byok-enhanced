@@ -131,6 +131,17 @@ impl RunEngine {
                 }
             }
             if changed {
+                tracing::info!(
+                    run_id = %prepared.run_id,
+                    conversation_id = %prepared.conversation_id,
+                    initial_messages = prepared.initial_messages.len(),
+                    message_ids = ?prepared
+                        .initial_messages
+                        .iter()
+                        .map(|message| message.message_id.as_str())
+                        .collect::<Vec<_>>(),
+                    "initial runtime messages committed"
+                );
                 let (barrier, ready) = CommitBarrier::before_continue();
                 if emit(
                     client,
@@ -164,6 +175,7 @@ impl RunEngine {
                 .join(",");
             tracing::info!(
                 conversation_id = prepared.conversation_id.as_str(),
+                request_id = prepared.cursor_request_id.as_deref().unwrap_or(""),
                 run_id = %prepared.run_id,
                 calls = round.calls.len(),
                 tool_call_ids = call_ids.as_str(),
@@ -252,6 +264,40 @@ impl RunEngine {
             if let Err(error) = hydrate_tool_images(&self.store, &mut history).await {
                 return (RunOutcome::Failed(error.into()), usage);
             }
+            let user_messages = messages
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .count();
+            let assistant_messages = messages
+                .iter()
+                .filter(|message| message.role == Role::Assistant)
+                .count();
+            let tool_messages = messages
+                .iter()
+                .filter(|message| message.role == Role::Tool)
+                .count();
+            let tail_message_ids: Vec<&str> = messages
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .map(|message| message.message_id.as_str())
+                .collect();
+            let history_ends_with_assistant = history
+                .last()
+                .is_some_and(|message| message.role == Role::Assistant);
+            tracing::info!(
+                provider_call_index,
+                checkpoint_id = checkpoint.0,
+                messages = messages.len(),
+                user_messages,
+                assistant_messages,
+                tool_messages,
+                tail_message_ids = ?tail_message_ids,
+                trailing_user_message = !history_ends_with_assistant,
+                continue_tail = history_ends_with_assistant,
+                "model context prepared"
+            );
             // The usage anchor counts persisted messages only; a transient
             // tail is provider-visible but never committed.
             let anchored_messages = history.len();
@@ -301,8 +347,22 @@ impl RunEngine {
                                     pending_insertions.push(insertion);
                                     continue;
                                 }
-                                Some(RunCommand::BreakMessages(messages)) => messages,
+                                Some(RunCommand::BreakMessages(messages)) => {
+                                    tracing::info!(
+                                        run_id = %prepared.run_id,
+                                        conversation_id = %prepared.conversation_id,
+                                        event_id = %messages.event_id,
+                                        messages = messages.messages.len(),
+                                        "breaking active model cycle for newer message"
+                                    );
+                                    messages
+                                }
                                 Some(RunCommand::Cancel) => {
+                                    tracing::info!(
+                                        run_id = %prepared.run_id,
+                                        conversation_id = %prepared.conversation_id,
+                                        "model cycle cancelled by run command"
+                                    );
                                     cycle_cancellation.cancel();
                                     let _ = cycle.await;
                                     let _ = emit(client, RunEvent::CycleInterrupted).await;
@@ -492,7 +552,16 @@ impl RunEngine {
                                             pending_insertions.push(insertion);
                                             continue;
                                         }
-                                        Some(RunCommand::BreakMessages(messages)) => messages,
+                                        Some(RunCommand::BreakMessages(messages)) => {
+                                            tracing::info!(
+                                                run_id = %prepared.run_id,
+                                                conversation_id = %prepared.conversation_id,
+                                                event_id = %messages.event_id,
+                                                messages = messages.messages.len(),
+                                                "breaking model retry wait for newer message"
+                                            );
+                                            messages
+                                        }
                                         Some(RunCommand::Cancel) => {
                                             let _ = emit(client, RunEvent::CycleInterrupted).await;
                                             return (RunOutcome::Cancelled, usage);

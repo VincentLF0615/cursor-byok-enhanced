@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.46 — 2026-12-20
+
+- **修复（issue #45 / #46：旧 Run 取消后带旧 run_id 的恢复请求重放 pending tool round，前台追问被忽略、无回复）**：
+  - **根因**：`compile::action` 仅识别 `UserMessageAction` / `BackgroundTaskCompletionAction` / `ExecutePlanAction` / `SummarizeAction`；其余动作（包括携带追问文本的 `InjectContextAction`、`StartPlanAction`、`SubscriptionNotificationAction`，以及 `CancelAction`、`ResumeAction` 等）全部落入默认分支，`starts_turn=false` → `RunAction::Resume { conversation_state.pending_tool_calls }`。当客户端把跟进消息放在 RunRequest 的 `InjectContextAction` 等动作中、同时携带旧 run 的 pending 工具调用时，引擎忽略追问内容并重放旧工具轮，`messages` 表无新 user 记录、模型上下文没有追问；日志因 `trace_metadata` 只映射 4 种动作而显示 `action="other"` 且 `user_message_id=""`。
+  - **RunRequest 动作显式分类**：`InjectContextAction`（UserContext / SystemContext）、`StartPlanAction` 与 `SubscriptionNotificationAction` 作为新 turn 编译（保留消息与事件身份，旧 `pending_tool_calls` 不再重放并记录日志）；仅 `ResumeAction` / 无 action / `GoalContinuationAction` 允许 `RunAction::Resume` 重放 pending 工具轮；`CancelAction` / `CancelSubagentAction` 在 runtime 层按取消处理（也覆盖以 RunRequest 形式到达的取消）；`ShellCommandAction` / `BackgroundShellAction` / `BackgroundSubagentAction` / `AsyncAskQuestionCompletionAction` 返回明确 `unsupported Cursor RunRequest action` Protocol 错误，绝不静默重放旧工具；`compile::prepare` 记录 `classified Cursor RunRequest action` 与忽略旧 pending 调用的日志。
+- **修复（issue #46 / #47：Stop/Cancel 未生效、取消目标错配与取消原因不可区分）**：
+  - `action_conversation` 除 transport 绑定与 InjectContext `expected_run_id` 外新增 request id 别名兜底（`request_alias`），旧 run_id / 旧 request_id 上的取消与动作可定位到同会话活跃 transport 并转发；
+  - `RunRequest` 携带 `CancelAction` / `CancelSubagentAction` 时不再进入 `compile::prepare` 启动新 Run，而是直接按 runtime 取消并正常结束该请求流；
+  - 取消全链路日志：`cancel action received` / `resolved conversation from request id alias` / `cancelling active run on cancel action` / `aborting running tool executions` / `cancel action dropped: no conversation binding`（无法归属时 warn 丢弃，不误取消其它会话）；取消原因补齐：同 transport 新 generation 取代、跨 transport `activate` 接管（含 `request_id`）、transport 断开、命令通道关闭、引擎关闭；
+  - 运行结束后的迟到 `ExecClientMessage`（工具结果）记录 `ignoring exec client message for a run that is no longer running` 并忽略，迟到结果不会重启模型调用。
+- **诊断日志（不含消息正文、命令参数或凭据）**：
+  - 接收：`agent run stream message received` / `bidi append received` / RunRequest trace metadata 补 `request_run_id`、精确 action 变体（`resume` / `inject_context` / `start_plan` / `cancel` / `subscription_notification` 等）、`injection_id`、`expected_run_id`、`user_message_id`、`pending_tool_calls`、`turns`、`root_messages`；
+  - 排队与投递：`queueing runtime message for active run delivery`、`runtime message delivery finished`、`message delivery result`、`conversation has no active run; queueing message for next generation`、`active run is closing; queueing message for next generation`、`taking queued messages for the next generation`、`runtime message delivered to active run`、`breaking active model cycle / tool round for newer message`、`detaching tool round without dispatch because a newer message is pending`；
+  - 模型上下文：每次模型调用前输出 `model context prepared`（`messages` / `user_messages` / `assistant_messages` / `tool_messages`、最近 6 条 `tail_message_ids`、`trailing_user_message`、`continue_tail`），`initial runtime messages committed`，恢复工具轮次日志补 `request_id`；
+  - 工具轮次：`dispatching tool round to client transport`（`request_id` / `round_id` / `calls` / `tool_call_ids`）、`tool round cancelled ...`。
+- **测试**：新增 `server/tests/resume_and_cancel.rs` 7 项集成测试（InjectContext RunRequest 新 turn 不重放旧工具、StartPlan RunRequest 新 turn、未支持 action 明确 Protocol 错误、RunRequest Cancel 取消活跃 Run、request 别名 transport 取消恢复中的工具轮次且忽略迟到结果、无会话绑定 Cancel 不误取消、跨 transport 追问打断恢复中的工具轮）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全部通过（含新增 7 项）。
+- 版本号升至 0.2.46。
+
 ## 0.2.45 — 2026-12-20
 
 - **修复（issue #45：后台完成通知触发独立运行后，前台续聊长时间无输出、工具卡缺失）**：

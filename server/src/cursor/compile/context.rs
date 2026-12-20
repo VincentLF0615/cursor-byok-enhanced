@@ -224,6 +224,15 @@ fn inline_request_context(request: &pb::AgentRunRequest) -> Option<&pb::RequestC
         pb::conversation_action::Action::UserMessageAction(action) => {
             action.request_context.as_ref()
         }
+        pb::conversation_action::Action::StartPlanAction(action) => action.request_context.as_ref(),
+        pb::conversation_action::Action::InjectContextAction(action) => {
+            match action.payload.as_ref() {
+                Some(pb::inject_context_action::Payload::UserContext(context)) => {
+                    context.request_context.as_ref()
+                }
+                _ => None,
+            }
+        }
         pb::conversation_action::Action::ExecutePlanAction(action) => {
             action.request_context.as_ref()
         }
@@ -243,6 +252,7 @@ fn expects_request_context(request: &pb::AgentRunRequest) -> bool {
             .and_then(|action| action.action.as_ref()),
         Some(
             pb::conversation_action::Action::UserMessageAction(_)
+                | pb::conversation_action::Action::StartPlanAction(_)
                 | pb::conversation_action::Action::ExecutePlanAction(_)
         )
     )

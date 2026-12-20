@@ -319,6 +319,22 @@ async fn feed_local(
                 .get("user_message_id")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(""),
+            request_run_id = metadata
+                .get("request_run_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            pending_tool_calls = metadata
+                .get("pending_tool_calls")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            turns = metadata
+                .get("turn_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            root_messages = metadata
+                .get("root_message_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
             "agent run stream message received"
         );
     }

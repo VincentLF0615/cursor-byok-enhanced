@@ -92,7 +92,7 @@ impl ConversationRuntime {
             // request context is still being loaded).
             let mut wake_pending: Vec<pb::BackgroundTaskCompletion> = Vec::new();
             let mut wake_in_progress = false;
-            loop {
+            'transport: loop {
                 let command = if draining {
                     if !handle.admissions_drained() {
                         tokio::select! {
@@ -143,6 +143,10 @@ impl ConversationRuntime {
                         Some(command) => command,
                         None => {
                             handle.mark_disconnected();
+                            tracing::info!(
+                                request_id = handle.request_id(),
+                                "transport command channel closed; cancelling active run"
+                            );
                             if let Some(generation) = current.as_ref() {
                                 generation.superseded.cancel();
                                 if let Some(run) = generation.run.lock().clone() {
@@ -232,6 +236,10 @@ impl ConversationRuntime {
                     }
                     TransportCommand::Disconnect => {
                         handle.mark_disconnected();
+                        tracing::info!(
+                            request_id = handle.request_id(),
+                            "cancelling active run because transport disconnected"
+                        );
                         if let Some(generation) = current.as_ref() {
                             generation.superseded.cancel();
                             if let Some(run) = generation.run.lock().clone() {
@@ -339,11 +347,91 @@ impl ConversationRuntime {
                                     Some(pb::agent_client_message::Message::RunRequest(
                                         request,
                                     )) => {
+                                        let action_type = request
+                                            .action
+                                            .as_ref()
+                                            .and_then(|action| action.action.as_ref())
+                                            .map(compile::action_type_name)
+                                            .unwrap_or("none");
+                                        let pending_tool_calls = request
+                                            .conversation_state
+                                            .as_ref()
+                                            .map_or(0, |state| state.pending_tool_calls.len());
+                                        let turns = request
+                                            .conversation_state
+                                            .as_ref()
+                                            .map_or(0, |state| state.turns.len());
+                                        let root_messages = request
+                                            .conversation_state
+                                            .as_ref()
+                                            .map_or(0, |state| {
+                                                state.root_prompt_messages_json.len()
+                                            });
+                                        let runtime_cancel = matches!(
+                                            request
+                                                .action
+                                                .as_ref()
+                                                .and_then(|action| action.action.as_ref()),
+                                            Some(
+                                                pb::conversation_action::Action::CancelAction(_)
+                                                    | pb::conversation_action::Action::CancelSubagentAction(_)
+                                            )
+                                        );
+                                        if runtime_cancel {
+                                            tracing::info!(
+                                                request_id = handle.request_id(),
+                                                conversation_id = request
+                                                    .conversation_id
+                                                    .as_deref()
+                                                    .unwrap_or(""),
+                                                run_id = request
+                                                    .run_id
+                                                    .as_deref()
+                                                    .unwrap_or(""),
+                                                action = action_type,
+                                                "RunRequest carries runtime action; handling without starting a run"
+                                            );
+                                            if let Some(conversation_id) =
+                                                request.conversation_id.as_deref()
+                                            {
+                                                if let Err(error) =
+                                                    handle.set_conversation_id(conversation_id)
+                                                {
+                                                    tracing::error!(
+                                                        request_id = handle.request_id(),
+                                                        %error,
+                                                        "invalid Cursor conversation id"
+                                                    );
+                                                    let _ = super::finish_failed(&handle, &error);
+                                                    continue;
+                                                }
+                                            }
+                                            if let Some(conversation_action) = request.action {
+                                                handle_conversation_action(
+                                                    &registry,
+                                                    &handle,
+                                                    current.as_ref(),
+                                                    conversation_action,
+                                                    None,
+                                                    true,
+                                                )
+                                                .await;
+                                            }
+                                            if current.is_none() {
+                                                super::finish_success(&handle);
+                                                break 'transport;
+                                            }
+                                            continue;
+                                        }
                                         tracing::info!(
                                             request_id = handle.request_id(),
                                             conversation_id =
                                                 request.conversation_id.as_deref().unwrap_or(""),
                                             run_id = request.run_id.as_deref().unwrap_or(""),
+                                            action = action_type,
+                                            pending_tool_calls,
+                                            turns,
+                                            root_messages,
                                             "starting Cursor run generation from RunRequest"
                                         );
                                         waiting_for_action = false;
@@ -389,6 +477,18 @@ impl ConversationRuntime {
                                         let Some(generation) = current.as_ref() else {
                                             continue;
                                         };
+                                        let running =
+                                            generation.run.lock().as_ref().is_some_and(|run| {
+                                                run.phase() == RunPhase::Running
+                                            });
+                                        if !running {
+                                            tracing::info!(
+                                                request_id = handle.request_id(),
+                                                id = message.id,
+                                                "ignoring exec client message for a run that is no longer running"
+                                            );
+                                            continue;
+                                        }
                                         match codec::client_event(
                                             &message,
                                             &generation.tool_runtime,
@@ -606,18 +706,22 @@ async fn action_conversation(
     registry: &ConversationRegistry,
     handle: &TransportHandle,
     action: &pb::conversation_action::Action,
-) -> Option<ConversationId> {
+) -> Option<(ConversationId, &'static str)> {
     if let Some(conversation_id) = handle.conversation_id() {
-        return Some(ConversationId::new(conversation_id));
+        return Some((ConversationId::new(conversation_id), "transport"));
     }
-    match action {
-        pb::conversation_action::Action::InjectContextAction(inject) => {
-            registry
-                .conversation_for_request(&inject.expected_run_id)
-                .await
+    if let pb::conversation_action::Action::InjectContextAction(inject) = action {
+        if let Some(conversation_id) = registry
+            .conversation_for_request(&inject.expected_run_id)
+            .await
+        {
+            return Some((conversation_id, "expected_run_id"));
         }
-        _ => None,
     }
+    registry
+        .conversation_for_request(handle.request_id())
+        .await
+        .map(|conversation_id| (conversation_id, "request_alias"))
 }
 
 async fn forward_conversation_action(
@@ -756,7 +860,24 @@ async fn handle_conversation_action(
         }
         return ConversationActionOutcome::Handled;
     };
-    let conversation = action_conversation(registry, handle, &action).await;
+    let conversation_match = action_conversation(registry, handle, &action).await;
+    let conversation_source = conversation_match
+        .as_ref()
+        .map(|(_, source)| *source)
+        .unwrap_or("");
+    let conversation = conversation_match.map(|(conversation_id, _)| conversation_id);
+    if conversation_source == "request_alias" {
+        tracing::info!(
+            request_id = handle.request_id(),
+            origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or(""),
+            conversation_id = conversation
+                .as_ref()
+                .map(ConversationId::as_str)
+                .unwrap_or(""),
+            action = compile::runtime_action_name(&action),
+            "resolved conversation from request id alias"
+        );
+    }
     match action {
         pb::conversation_action::Action::UserMessageAction(action) => {
             let user_message_id = action
@@ -975,6 +1096,17 @@ async fn handle_conversation_action(
             ConversationActionOutcome::Handled
         }
         pb::conversation_action::Action::CancelAction(_) => {
+            let origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or("");
+            tracing::info!(
+                request_id = handle.request_id(),
+                origin_request_id,
+                conversation_id = conversation
+                    .as_ref()
+                    .map(ConversationId::as_str)
+                    .unwrap_or(""),
+                conversation_source,
+                "cancel action received"
+            );
             if forward_if_owner_elsewhere(
                 registry,
                 handle,
@@ -987,16 +1119,67 @@ async fn handle_conversation_action(
                 return ConversationActionOutcome::Handled;
             }
             if let Some(generation) = current {
-                if let Some(run) = generation.run.lock().clone() {
+                let run = generation.run.lock().clone();
+                let run_id = run
+                    .as_ref()
+                    .map(|run| run.run_id().to_string())
+                    .unwrap_or_default();
+                tracing::info!(
+                    request_id = handle.request_id(),
+                    origin_request_id,
+                    conversation_id = conversation
+                        .as_ref()
+                        .map(ConversationId::as_str)
+                        .unwrap_or(""),
+                    run_id = %run_id,
+                    "cancelling active run on cancel action"
+                );
+                if let Some(run) = run {
                     run.cancel();
                 }
-                for id in generation.tool_runtime.drain_running().await {
+                let aborted = generation.tool_runtime.drain_running().await;
+                if !aborted.is_empty() {
+                    tracing::info!(
+                        request_id = handle.request_id(),
+                        aborted = ?aborted,
+                        "aborting running tool executions for cancel action"
+                    );
+                }
+                for id in aborted {
                     let _ = handle.emit(&codec::abort(id));
                 }
+            } else if conversation.is_some() {
+                tracing::warn!(
+                    request_id = handle.request_id(),
+                    origin_request_id,
+                    conversation_id = conversation
+                        .as_ref()
+                        .map(ConversationId::as_str)
+                        .unwrap_or(""),
+                    "cancel action received but conversation has no active run on this transport"
+                );
+            } else {
+                tracing::warn!(
+                    request_id = handle.request_id(),
+                    origin_request_id,
+                    "cancel action dropped: no conversation binding"
+                );
             }
             ConversationActionOutcome::Handled
         }
         pb::conversation_action::Action::CancelSubagentAction(action) => {
+            let origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or("");
+            tracing::info!(
+                request_id = handle.request_id(),
+                origin_request_id,
+                conversation_id = conversation
+                    .as_ref()
+                    .map(ConversationId::as_str)
+                    .unwrap_or(""),
+                conversation_source,
+                subagent_id = action.subagent_id.as_str(),
+                "cancel subagent action received"
+            );
             if forward_if_owner_elsewhere(
                 registry,
                 handle,
@@ -1014,15 +1197,33 @@ async fn handle_conversation_action(
                     .running_task_exec_id(&action.subagent_id)
                     .await
                 {
+                    tracing::info!(
+                        request_id = handle.request_id(),
+                        exec_id = id,
+                        subagent_id = action.subagent_id.as_str(),
+                        "aborting subagent on cancel subagent action"
+                    );
                     let _ = handle.emit(&codec::abort(id));
+                } else {
+                    tracing::info!(
+                        request_id = handle.request_id(),
+                        subagent_id = action.subagent_id.as_str(),
+                        "cancel subagent action found no running subagent"
+                    );
                 }
+            } else {
+                tracing::warn!(
+                    request_id = handle.request_id(),
+                    origin_request_id,
+                    "cancel subagent action dropped: no active run on this transport"
+                );
             }
             ConversationActionOutcome::Handled
         }
         action => {
             tracing::warn!(
                 request_id = handle.request_id(),
-                action = runtime_action_name(&action),
+                action = compile::runtime_action_name(&action),
                 "ignoring unsupported runtime ConversationAction"
             );
             ConversationActionOutcome::Handled
@@ -1045,6 +1246,11 @@ async fn start_generation(
     let previous_finished = if let Some(previous) = current.take() {
         previous.superseded.cancel();
         if let Some(run) = previous.run.lock().clone() {
+            tracing::info!(
+                request_id = handle.request_id(),
+                previous_run_id = %run.run_id(),
+                "cancelling previous generation on the same transport"
+            );
             run.cancel();
         }
         for id in previous.tool_runtime.interrupt_for_run_replacement().await {
@@ -1517,26 +1723,4 @@ fn spawn_run_request(
                 .await;
         }
     });
-}
-
-fn runtime_action_name(action: &pb::conversation_action::Action) -> &'static str {
-    use pb::conversation_action::Action;
-
-    match action {
-        Action::UserMessageAction(_) => "UserMessageAction",
-        Action::ResumeAction(_) => "ResumeAction",
-        Action::CancelAction(_) => "CancelAction",
-        Action::SummarizeAction(_) => "SummarizeAction",
-        Action::ShellCommandAction(_) => "ShellCommandAction",
-        Action::StartPlanAction(_) => "StartPlanAction",
-        Action::ExecutePlanAction(_) => "ExecutePlanAction",
-        Action::AsyncAskQuestionCompletionAction(_) => "AsyncAskQuestionCompletionAction",
-        Action::CancelSubagentAction(_) => "CancelSubagentAction",
-        Action::BackgroundTaskCompletionAction(_) => "BackgroundTaskCompletionAction",
-        Action::BackgroundShellAction(_) => "BackgroundShellAction",
-        Action::BackgroundSubagentAction(_) => "BackgroundSubagentAction",
-        Action::SubscriptionNotificationAction(_) => "SubscriptionNotificationAction",
-        Action::GoalContinuationAction(_) => "GoalContinuationAction",
-        Action::InjectContextAction(_) => "InjectContextAction",
-    }
 }

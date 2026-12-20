@@ -3,6 +3,7 @@ use prost::Message;
 
 use crate::{
     cursor::{
+        compile::action_type_name,
         conversation::TransportCommand,
         protocol::{
             events,
@@ -111,23 +112,27 @@ impl DecodedAppend {
             .action
             .as_ref()
             .and_then(|action| action.action.as_ref())
-            .map(|action| match action {
-                agent::conversation_action::Action::UserMessageAction(action) => {
-                    let history = action.conversation_history.as_ref();
-                    (
-                        "user_message",
-                        history.map_or(0, |history| history.messages.len()),
-                        history.map_or(0, history_image_count),
-                    )
+            .map(|action| {
+                let action_type = action_type_name(action);
+                match action {
+                    agent::conversation_action::Action::UserMessageAction(user_message) => {
+                        let history = user_message.conversation_history.as_ref();
+                        (
+                            action_type,
+                            history.map_or(0, |history| history.messages.len()),
+                            history.map_or(0, history_image_count),
+                        )
+                    }
+                    _ => (action_type, 0, 0),
                 }
-                agent::conversation_action::Action::BackgroundTaskCompletionAction(_) => {
-                    ("background_task_completion", 0, 0)
-                }
-                agent::conversation_action::Action::ExecutePlanAction(_) => ("execute_plan", 0, 0),
-                agent::conversation_action::Action::SummarizeAction(_) => ("summarize", 0, 0),
-                _ => ("other", 0, 0),
             })
             .unwrap_or(("none", 0, 0));
+        let (_, injection_id, expected_run_id, user_message_id) = request
+            .action
+            .as_ref()
+            .and_then(|action| action.action.as_ref())
+            .map(conversation_action_ids)
+            .unwrap_or(("none", "", "", ""));
         let state = request.conversation_state.as_ref();
         serde_json::json!({
             "append_seqno": seqno,
@@ -135,10 +140,15 @@ impl DecodedAppend {
             "conversation_id": request.conversation_id,
             "model_id": self.model_id(),
             "action_type": action_type,
+            "request_run_id": request.run_id.as_deref().unwrap_or(""),
+            "injection_id": injection_id,
+            "expected_run_id": expected_run_id,
+            "user_message_id": user_message_id,
             "conversation_history_messages": history_messages,
             "conversation_history_images": history_images,
             "root_message_count": state.map_or(0, |state| state.root_prompt_messages_json.len()),
             "turn_count": state.map_or(0, |state| state.turns.len()),
+            "pending_tool_calls": state.map_or(0, |state| state.pending_tool_calls.len()),
             "prefetched_blob_count": request.pre_fetched_blobs.len(),
         })
     }
@@ -147,10 +157,19 @@ impl DecodedAppend {
 fn conversation_action_trace(
     action: &agent::ConversationAction,
 ) -> (&'static str, &str, &str, &str) {
-    use agent::conversation_action::Action;
     match action.action.as_ref() {
-        Some(Action::UserMessageAction(action)) => (
-            "user_message",
+        Some(action) => conversation_action_ids(action),
+        None => ("none", "", "", ""),
+    }
+}
+
+fn conversation_action_ids(
+    action: &agent::conversation_action::Action,
+) -> (&'static str, &str, &str, &str) {
+    use agent::conversation_action::Action;
+    let action_type = action_type_name(action);
+    let (injection_id, expected_run_id, user_message_id) = match action {
+        Action::UserMessageAction(action) => (
             "",
             "",
             action
@@ -159,7 +178,7 @@ fn conversation_action_trace(
                 .map(|message| message.message_id.as_str())
                 .unwrap_or(""),
         ),
-        Some(Action::InjectContextAction(action)) => {
+        Action::InjectContextAction(action) => {
             let user_message_id = match action.payload.as_ref() {
                 Some(agent::inject_context_action::Payload::UserContext(context)) => context
                     .user_message
@@ -169,20 +188,32 @@ fn conversation_action_trace(
                 _ => "",
             };
             (
-                "inject_context",
                 action.injection_id.as_str(),
                 action.expected_run_id.as_str(),
                 user_message_id,
             )
         }
-        Some(Action::BackgroundTaskCompletionAction(_)) => {
-            ("background_task_completion", "", "", "")
-        }
-        Some(Action::CancelAction(_)) => ("cancel", "", "", ""),
-        Some(Action::CancelSubagentAction(_)) => ("cancel_subagent", "", "", ""),
-        Some(_) => ("other", "", "", ""),
-        None => ("none", "", "", ""),
-    }
+        Action::StartPlanAction(action) => (
+            "",
+            "",
+            action
+                .user_message
+                .as_ref()
+                .map(|message| message.message_id.as_str())
+                .unwrap_or(""),
+        ),
+        Action::SubscriptionNotificationAction(action) => (
+            "",
+            "",
+            action
+                .notifications
+                .first()
+                .map(|message| message.message_id.as_str())
+                .unwrap_or(""),
+        ),
+        _ => ("", "", ""),
+    };
+    (action_type, injection_id, expected_run_id, user_message_id)
 }
 
 fn client_message_type(message: &agent::agent_client_message::Message) -> &'static str {
