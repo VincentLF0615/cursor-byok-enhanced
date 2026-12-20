@@ -5,7 +5,13 @@ mod fake_provider;
 #[path = "support/fixtures.rs"]
 mod fixtures;
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 
 use axum::{
     body::{to_bytes, Body},
@@ -18,7 +24,13 @@ use cursor_server::{
     cursor::{
         prompting::{PromptAssets, PromptCompiler},
         protocol::{connect, proto::agent::v1 as agent, proto::aiserver::v1 as ai},
-        services::{auto_review::AutoReviewConfig, bugbot::AgentReviewConfig},
+        services::{
+            auto_review::{
+                self, AutoReviewBackupConfig, AutoReviewConfig, AutoReviewMode, AutoReviewState,
+                ClassifyFailure, ClassifySource, ReviewDecision,
+            },
+            bugbot::AgentReviewConfig,
+        },
         transport::TransportRegistry,
         TransportCommand,
     },
@@ -139,6 +151,7 @@ async fn magpie_mode_serves_the_classifier_locally() {
         AutoReviewConfig {
             mode: cursor_server::cursor::services::auto_review::AutoReviewMode::Magpie,
             model: "group/classifier".into(),
+            ..AutoReviewConfig::default()
         },
         None,
     )
@@ -191,6 +204,7 @@ async fn magpie_failure_returns_an_error_result_for_fail_closed_client_handling(
         AutoReviewConfig {
             mode: cursor_server::cursor::services::auto_review::AutoReviewMode::Magpie,
             model: "group/missing".into(),
+            ..AutoReviewConfig::default()
         },
         None,
     )
@@ -320,6 +334,7 @@ async fn legacy_run_without_inline_context_loads_it_and_applies_magpie_review() 
     registry.set_auto_review(AutoReviewConfig {
         mode: cursor_server::cursor::services::auto_review::AutoReviewMode::Magpie,
         model: "group/classifier".into(),
+        ..AutoReviewConfig::default()
     });
     let handle = registry.get_or_create("legacy-run").await.unwrap();
     let mut output = handle.subscribe();
@@ -517,4 +532,424 @@ async fn legacy_run_without_inline_context_loads_it_and_applies_magpie_review() 
         "the client-computed context must reach the run: {context_texts:?}"
     );
     assert!(requests[1].prompt.instructions.contains("Auto-Review"));
+}
+
+fn official_payload(decision: agent::SmartModeClassifierDecision, reason: Option<&str>) -> Vec<u8> {
+    ai::ClassifyAgentAutoReviewResponse {
+        result: Some(agent::SmartModeClassifierResult {
+            result: Some(agent::smart_mode_classifier_result::Result::Success(
+                agent::SmartModeClassifierSuccess {
+                    decision: decision as i32,
+                    block_reason: reason.map(str::to_owned),
+                    ..Default::default()
+                },
+            )),
+        }),
+        server_duration_ms: Some(5),
+    }
+    .encode_to_vec()
+}
+
+/// Spawns a local fake Cursor upstream for `ClassifyAgentAutoReview` and
+/// records the `attempt_index` of every request it receives.
+async fn spawn_official_upstream(
+    reply: impl Fn(usize) -> (Duration, StatusCode, Vec<u8>) + Clone + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<u32>>>) {
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let recorder = attempts.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/aiserver.v1.AiService/ClassifyAgentAutoReview",
+        post(move |request: Request<Body>| {
+            let recorder = recorder.clone();
+            let hits = hits.clone();
+            let reply = reply.clone();
+            async move {
+                let body = to_bytes(request.into_body(), usize::MAX).await.unwrap();
+                let decoded = ai::ClassifyAgentAutoReviewRequest::decode(body.as_ref()).unwrap();
+                let hit = hits.fetch_add(1, Ordering::SeqCst);
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push(decoded.attempt_index.unwrap_or(0));
+                let (delay, status, payload) = reply(hit);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                axum::http::Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "application/proto")
+                    .body(Body::from(payload))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), attempts)
+}
+
+fn official_args() -> (
+    agent::SmartModeClassifierArgs,
+    Vec<String>,
+    Vec<(String, String)>,
+) {
+    (
+        classify_request().args.expect("classifier args"),
+        vec!["/repo".to_string()],
+        vec![("authorization".to_string(), "Bearer test-token".to_string())],
+    )
+}
+
+fn classifier_allow_events() -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("{\"decision\":\"ALLOW\",\"reason\":\"safe echo\"}".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]
+}
+
+#[tokio::test]
+async fn official_timeout_uses_the_configured_deadline_and_reports_source_and_elapsed() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = Arc::new(fake_provider::FakeProvider::default());
+    let payload = official_payload(agent::SmartModeClassifierDecision::Allow, None);
+    let (base, attempts) = spawn_official_upstream(move |_| {
+        (Duration::from_millis(1200), StatusCode::OK, payload.clone())
+    })
+    .await;
+    let state = AutoReviewState::new(store.clone());
+    state.set_official_base(&base);
+    state.set_config(AutoReviewConfig {
+        mode: AutoReviewMode::Official,
+        official_timeout_seconds: 1,
+        retry_once: false,
+        ..AutoReviewConfig::default()
+    });
+    let (args, workspace_paths, headers) = official_args();
+
+    let failure = auto_review::classify(
+        &state,
+        provider.clone(),
+        &store,
+        &headers,
+        &args,
+        &workspace_paths,
+    )
+    .await
+    .expect_err("the 1s deadline must expire before the 1.2s reply");
+    assert_eq!(failure.primary.source, ClassifySource::Official);
+    assert_eq!(
+        failure.primary.failure,
+        ClassifyFailure::Timeout {
+            stage: "request",
+            limit_seconds: 1
+        }
+    );
+    assert_eq!(failure.primary.attempts, 1);
+    assert!(failure.backup.is_none());
+    assert_eq!(*attempts.lock().unwrap(), vec![0]);
+    assert_eq!(provider.requests().len(), 0);
+    let reason = failure.manual_reason();
+    assert!(reason.contains("Cursor 官方分类器超时"), "{reason}");
+    assert!(reason.contains("上限 1 秒"), "{reason}");
+    assert!(reason.contains("请手动审批"), "{reason}");
+
+    // Raising the configured deadline lets the same delayed reply succeed.
+    state.set_config(AutoReviewConfig {
+        mode: AutoReviewMode::Official,
+        official_timeout_seconds: 5,
+        ..AutoReviewConfig::default()
+    });
+    let decision =
+        auto_review::classify(&state, provider, &store, &headers, &args, &workspace_paths)
+            .await
+            .expect("a 5s deadline covers a 1.2s reply");
+    assert_eq!(decision.source, ClassifySource::Official);
+    assert_eq!(decision.attempts, 1);
+    assert_eq!(
+        ReviewDecision::from_result(Some(&decision.result)),
+        ReviewDecision::Allow
+    );
+}
+
+#[tokio::test]
+async fn explicit_official_block_is_kept_and_never_sent_to_the_backup() {
+    let (_directory, store) = fixtures::temp_store().await;
+    add_classifier_model(&store).await;
+    let provider = Arc::new(fake_provider::FakeProvider::default());
+    let payload = official_payload(
+        agent::SmartModeClassifierDecision::Block,
+        Some("deletes the root directory"),
+    );
+    let (base, attempts) =
+        spawn_official_upstream(move |_| (Duration::ZERO, StatusCode::OK, payload.clone())).await;
+    let state = AutoReviewState::new(store.clone());
+    state.set_official_base(&base);
+    state.set_config(AutoReviewConfig {
+        mode: AutoReviewMode::Official,
+        backup: AutoReviewBackupConfig {
+            enabled: true,
+            model: "group/classifier".into(),
+        },
+        ..AutoReviewConfig::default()
+    });
+    let (args, workspace_paths, headers) = official_args();
+
+    let decision = auto_review::classify(
+        &state,
+        provider.clone(),
+        &store,
+        &headers,
+        &args,
+        &workspace_paths,
+    )
+    .await
+    .expect("an explicit block is a verdict, not a failure");
+    assert_eq!(decision.source, ClassifySource::Official);
+    assert_eq!(decision.attempts, 1);
+    assert!(decision.fallback.is_none());
+    assert_eq!(*attempts.lock().unwrap(), vec![0], "no retry on a verdict");
+    assert_eq!(
+        ReviewDecision::from_result(Some(&decision.result)),
+        ReviewDecision::Block {
+            reason: "deletes the root directory".into()
+        }
+    );
+    assert_eq!(
+        provider.requests().len(),
+        0,
+        "an explicit official block must never reach the backup classifier"
+    );
+}
+
+#[tokio::test]
+async fn official_timeout_retries_once_then_the_backup_reviews() {
+    let (_directory, store) = fixtures::temp_store().await;
+    add_classifier_model(&store).await;
+    let provider = Arc::new(fake_provider::FakeProvider::default());
+    provider.push(classifier_allow_events());
+    let payload = official_payload(agent::SmartModeClassifierDecision::Allow, None);
+    let (base, attempts) = spawn_official_upstream(move |_| {
+        (Duration::from_millis(1200), StatusCode::OK, payload.clone())
+    })
+    .await;
+    let state = AutoReviewState::new(store.clone());
+    state.set_official_base(&base);
+    state.set_config(AutoReviewConfig {
+        mode: AutoReviewMode::Official,
+        model: String::new(),
+        official_timeout_seconds: 1,
+        magpie_timeout_seconds: 5,
+        retry_once: true,
+        backup: AutoReviewBackupConfig {
+            enabled: true,
+            model: "group/classifier".into(),
+        },
+    });
+    let (args, workspace_paths, headers) = official_args();
+
+    let decision = auto_review::classify(
+        &state,
+        provider.clone(),
+        &store,
+        &headers,
+        &args,
+        &workspace_paths,
+    )
+    .await
+    .expect("the backup classifier rescues the timed-out official call");
+    assert_eq!(decision.source, ClassifySource::BackupMagpie);
+    assert_eq!(decision.attempts, 2);
+    let fallback = decision.fallback.expect("primary failure recorded");
+    assert_eq!(fallback.failure.kind(), "timeout");
+    assert_eq!(fallback.attempts, 2);
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec![0, 1],
+        "the retry carries attempt_index=1 and only the classify RPC is repeated"
+    );
+    assert_eq!(provider.requests().len(), 1, "backup model called once");
+    assert_eq!(
+        ReviewDecision::from_result(Some(&decision.result)),
+        ReviewDecision::Allow
+    );
+}
+
+#[tokio::test]
+async fn backup_timeout_falls_back_to_manual_approval() {
+    let (_directory, store) = fixtures::temp_store().await;
+    add_classifier_model(&store).await;
+    let provider = Arc::new(fake_provider::FakeProvider::default());
+    provider.push_pending();
+    let payload = official_payload(agent::SmartModeClassifierDecision::Allow, None);
+    let (base, _) = spawn_official_upstream(move |_| {
+        (Duration::from_millis(1200), StatusCode::OK, payload.clone())
+    })
+    .await;
+    let state = AutoReviewState::new(store.clone());
+    state.set_official_base(&base);
+    state.set_config(AutoReviewConfig {
+        mode: AutoReviewMode::Official,
+        model: String::new(),
+        official_timeout_seconds: 1,
+        magpie_timeout_seconds: 1,
+        retry_once: false,
+        backup: AutoReviewBackupConfig {
+            enabled: true,
+            model: "group/classifier".into(),
+        },
+    });
+    let (args, workspace_paths, headers) = official_args();
+
+    let failure =
+        auto_review::classify(&state, provider, &store, &headers, &args, &workspace_paths)
+            .await
+            .expect_err("a timed-out backup still fails closed");
+    assert_eq!(failure.primary.failure.kind(), "timeout");
+    let backup = failure.backup.as_ref().expect("backup failure recorded");
+    assert_eq!(backup.source, ClassifySource::BackupMagpie);
+    assert_eq!(
+        backup.failure,
+        ClassifyFailure::Timeout {
+            stage: "classifier",
+            limit_seconds: 1
+        }
+    );
+    let reason = failure.manual_reason();
+    assert!(reason.contains("Cursor 官方分类器超时"), "{reason}");
+    assert!(reason.contains("备用 Magpie 分类器超时"), "{reason}");
+    assert!(reason.ends_with("请手动审批。"), "{reason}");
+}
+
+#[tokio::test]
+async fn official_auth_failure_is_not_retried_and_skips_the_backup() {
+    let (_directory, store) = fixtures::temp_store().await;
+    add_classifier_model(&store).await;
+    let provider = Arc::new(fake_provider::FakeProvider::default());
+    let (base, attempts) = spawn_official_upstream(|_| {
+        (
+            Duration::ZERO,
+            StatusCode::UNAUTHORIZED,
+            b"unauthorized".to_vec(),
+        )
+    })
+    .await;
+    let state = AutoReviewState::new(store.clone());
+    state.set_official_base(&base);
+    state.set_config(AutoReviewConfig {
+        mode: AutoReviewMode::Official,
+        retry_once: true,
+        backup: AutoReviewBackupConfig {
+            enabled: true,
+            model: "group/classifier".into(),
+        },
+        ..AutoReviewConfig::default()
+    });
+    let (args, workspace_paths, headers) = official_args();
+
+    let failure = auto_review::classify(
+        &state,
+        provider.clone(),
+        &store,
+        &headers,
+        &args,
+        &workspace_paths,
+    )
+    .await
+    .expect_err("401 is an authentication failure");
+    assert_eq!(
+        failure.primary.failure,
+        ClassifyFailure::Auth { status: 401 }
+    );
+    assert_eq!(failure.primary.attempts, 1);
+    assert!(failure.backup.is_none());
+    assert_eq!(*attempts.lock().unwrap(), vec![0], "401 must not retry");
+    assert_eq!(
+        provider.requests().len(),
+        0,
+        "401 must not trigger the backup classifier"
+    );
+    let reason = failure.manual_reason();
+    assert!(reason.contains("鉴权失败（HTTP 401"), "{reason}");
+    assert!(reason.contains("切换为 Magpie 模型"), "{reason}");
+}
+
+#[tokio::test]
+async fn transient_official_failures_retry_once_with_the_next_attempt_index() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = Arc::new(fake_provider::FakeProvider::default());
+    let (base, attempts) = spawn_official_upstream(|_| {
+        (
+            Duration::ZERO,
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"busy".to_vec(),
+        )
+    })
+    .await;
+    let state = AutoReviewState::new(store.clone());
+    state.set_official_base(&base);
+    state.set_config(AutoReviewConfig {
+        mode: AutoReviewMode::Official,
+        retry_once: true,
+        ..AutoReviewConfig::default()
+    });
+    let (args, workspace_paths, headers) = official_args();
+
+    let failure =
+        auto_review::classify(&state, provider, &store, &headers, &args, &workspace_paths)
+            .await
+            .expect_err("503 persists past the single retry");
+    assert_eq!(failure.primary.failure.kind(), "upstream_status");
+    assert_eq!(failure.primary.attempts, 2);
+    assert!(failure.backup.is_none());
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec![0, 1],
+        "only one retry, carrying attempt_index=1"
+    );
+    let reason = failure.manual_reason();
+    assert!(reason.contains("暂时不可用（HTTP 503"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_transient_official_failure_that_recovers_on_retry_yields_the_verdict() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = Arc::new(fake_provider::FakeProvider::default());
+    let payload = official_payload(agent::SmartModeClassifierDecision::Allow, None);
+    let (base, attempts) = spawn_official_upstream(move |hit| {
+        if hit == 0 {
+            (
+                Duration::ZERO,
+                StatusCode::BAD_GATEWAY,
+                b"upstream hiccup".to_vec(),
+            )
+        } else {
+            (Duration::ZERO, StatusCode::OK, payload.clone())
+        }
+    })
+    .await;
+    let state = AutoReviewState::new(store.clone());
+    state.set_official_base(&base);
+    state.set_config(AutoReviewConfig {
+        mode: AutoReviewMode::Official,
+        retry_once: true,
+        ..AutoReviewConfig::default()
+    });
+    let (args, workspace_paths, headers) = official_args();
+
+    let decision =
+        auto_review::classify(&state, provider, &store, &headers, &args, &workspace_paths)
+            .await
+            .expect("the retry recovers the verdict");
+    assert_eq!(decision.source, ClassifySource::Official);
+    assert_eq!(decision.attempts, 2);
+    assert!(decision.fallback.is_none());
+    assert_eq!(*attempts.lock().unwrap(), vec![0, 1]);
+    assert_eq!(
+        ReviewDecision::from_result(Some(&decision.result)),
+        ReviewDecision::Allow
+    );
 }

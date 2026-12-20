@@ -48,14 +48,26 @@ pub async fn classify_agent_auto_review(
                 config.model.trim(),
                 args,
                 &request.workspace_paths,
+                config.magpie_timeout(),
             )
             .await
             {
-                Ok(result) => result,
+                Ok(reply) => {
+                    tracing::info!(
+                        source = "magpie",
+                        tool_call_id = args.tool_call_id.as_str(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "auto review classifier call finished"
+                    );
+                    reply.result
+                }
                 Err(error) => {
                     tracing::warn!(
                         %error,
-                        tool_call_id = args.tool_call_id,
+                        tool_call_id = args.tool_call_id.as_str(),
+                        error_kind = error.kind(),
+                        stage = error.stage(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
                         "auto review local classifier failed"
                     );
                     auto_review::error_result(&error.to_string())

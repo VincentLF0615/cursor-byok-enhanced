@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.42**，对应插件 `0.2.93`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.43**，对应插件 `0.2.96`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -98,13 +98,23 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 **机制**：
 
 - `cursor/services/model_catalog.rs`：本地与插件模型在 `AvailableModel` 写入 `supports_smart_mode_classifier = true`（tag 45），客户端 `hasSmartModeClassifierModel()` 允许选择 Auto-Review。
-- `cursor/services/auto_review.rs`：从 `RequestContext.env.smart_mode_classifier_auto_mode_enabled == true` 激活；构造 `SmartModeClassifierArgs`（Shell / MCP / fetch_mcp_resource / WebFetch 目标、工作区路径、project/user/admin auto-run instructions、最近 2 条 user/assistant 对话，8K 字符上限）。官方模式使用当前 Run 捕获的 Cursor 请求头（`authorization`/`user-agent`/`x-client-key`/`x-cursor-*`）调用 `https://api2.cursor.sh/aiserver.v1.AiService/ClassifyAgentAutoReview`（10 秒超时）；Magpie 模式用控制台指定的模型本地分类（15 秒超时，JSON `{"decision":"ALLOW|BLOCK","reason"}`）。任何错误、空结果或非 ALLOW 判定均按 fail-closed 返回手动审批。
+- `cursor/services/auto_review.rs`：从 `RequestContext.env.smart_mode_classifier_auto_mode_enabled == true` 激活；构造 `SmartModeClassifierArgs`（Shell / MCP / fetch_mcp_resource / WebFetch 目标、工作区路径、project/user/admin auto-run instructions、最近 2 条 user/assistant 对话，8K 字符上限）。官方模式使用当前 Run 捕获的 Cursor 请求头（`authorization`/`user-agent`/`x-client-key`/`x-cursor-*`）调用 `https://api2.cursor.sh/aiserver.v1.AiService/ClassifyAgentAutoReview`（超时可配置，默认 15 秒，5–120 秒）；Magpie 模式用控制台指定的模型本地分类（默认 15 秒超时，JSON `{"decision":"ALLOW|BLOCK","reason"}`）。任何错误、空结果或非 ALLOW 判定均按 fail-closed 返回手动审批。
 - `cursor/tools/codec/*`：ALLOW 写 `skip_approval=true` + `smart_mode_classifier_allowed=true`；BLOCK 写 `smart_mode_approval{request_id, reason}`（ShellArgs / McpArgs / fetch_mcp_resource / WebFetch）。
 - `api/cursor/auto_review.rs`：Magpie 模式下本地响应 `POST /aiserver.v1.AiService/ClassifyAgentAutoReview`（覆盖 managed-local / 私有推理客户端直连），官方模式透传上游；`local_app/proxy.rs` 仅在 Magpie 模式下把该路径路由到本地。
 - `cursor/compile/context.rs` / `cursor/services/context_sync.rs`：`UserMessageAction` / `ExecutePlanAction` 既无内联 `RequestContext` 也无 `request_context_parts` 时，通过 exec 协议 `RequestContextArgs` 向客户端请求上下文（10 秒超时回退默认上下文），修复 headless CLI 不带上下文导致 Auto-Review 不启用；`ResumeAction` 保持原行为；同步补齐 blob 模式刷新时的 `env` 与 auto-run 权限字段。
 - `classify_magpie` 的 `llm_calls.call_id` 使用 UUID，避免同一 `tool_call_id` 重复分类触发唯一约束。
 
 **测试**：`server/tests/auto_review.rs`（本地 Magpie 分类、失败 fail-closed、官方转发与鉴权头保留、无内联上下文请求上下文并应用 Magpie 审核）及 `cursor/tools` 派发/编码单测；真实 Grok Build 3.35.4 界面验证官方与 Magpie 的允许/拦截流程。
+
+**0.2.43（issue #44）容错增强**：
+
+- `AutoReviewConfig` 新增 `officialTimeoutSeconds` / `magpieTimeoutSeconds`（默认 15，允许 5–120，camelCase serde + `Default`，旧配置缺省自动补齐）；`retryOnce`（默认开启）与 `backup { enabled, model }`（默认关闭）。
+- 官方分类器改为单次总 deadline（`tokio::time::Instant::now() + timeout`）覆盖 `send()` 与 `response.bytes()`；超时区分 `request` / `response` 阶段。错误改为结构化 `ClassifyFailure`（`Timeout{stage,limit_seconds}` / `Transport` / `Auth{status}` / `Upstream{status,detail}` / `EmptyResponse` / `Malformed` / `Reported` / `Config`）。
+- `classify()` 对 `retryable()` 失败最多重试一次（`attempt_index = 1`），随后在官方无结论失败且 `backup` 启用时调用备用 Magpie 分类器；`Auth` / `Config` 不重试也不触发备用，`Success(Allow|Block)` 是结论不是失败。
+- 手动审批 reason 由 `ClassifyFailureSummary::manual_reason()` 生成，写明分类来源（Cursor 官方分类器 / Magpie 分类器 / 备用 Magpie 分类器）、失败类型与耗时；`review_call` 日志包含 `source` / `error_kind` / `stage` / `elapsed_ms` / `attempts` / `fallback_used`。
+- `router_with_agent_review(..., Some(upstream))` 同时把官方分类器 base URL 指向该假上游（`AutoReviewState::set_official_base`），供集成测试模拟延迟/状态码/重试。
+
+**测试**：`server/tests/auto_review.rs`（本地 Magpie 分类、失败 fail-closed、官方转发与鉴权头保留、无内联上下文请求上下文并应用 Magpie 审核；0.2.43 新增超时阈值与可配置生效、明确拒绝不触发备用、超时重试后转备用、备用超时、401 不重试不备用、瞬时 5xx 单次重试与 `attempt_index=1`）及 `cursor/tools` 派发/编码单测；真实 Grok Build 3.35.4 界面验证官方与 Magpie 的允许/拦截流程。
 
 ---
 
@@ -154,7 +164,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.42
+  --version          → 输出 0.2.43
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -174,7 +184,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.42`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.43`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 

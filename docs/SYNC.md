@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.42`，发布标签 `engine-0.2.42`
+- 当前引擎版本：`0.2.43`，发布标签 `engine-0.2.43`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.42 -m "cursor-byok-enhanced engine 0.2.42"
+git tag -a engine-0.2.43 -m "cursor-byok-enhanced engine 0.2.43"
 git push origin main
-git push origin engine-0.2.42
+git push origin engine-0.2.43
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.42
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.42 --depth 1 \
+git clone --branch engine-0.2.43 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.43` | `0.2.96` | Auto-Review 分类器容错：官方/Magpie 超时可配置（默认 15 秒，5–120 秒）、瞬时失败重试一次、显式启用的备用 Magpie 审核（仅无结论失败触发，保留官方明确结论）、失败类型细分与审批原因/日志显示来源与耗时（issue #44） |
 | `0.2.42` | `0.2.93` | 官方共存模式目录回退缓存：`AvailableModels`/`GetUsableModels` 缓存最近一次成功的官方目录（内存 + 磁盘，30 天 TTL），上游失败/5xx/429 时合并缓存而非返回纯本地目录，避免客户端清空 `modelOverrideDisabled` 与选中项回退 Auto；401/403 不读缓存；支持 gzip 压缩帧（issue #40） |
 | `0.2.41` | `0.2.92` | `RunSSE`/`RunPoll` 未知 `request_id` 的路由等待改为有界（默认 20 秒），超时返回 Connect `not_found` 结束帧，修复引擎重启或旧会话重连后永久挂在「Planning next moves」（issue #38） |
 | `0.2.40` | `0.2.90` | 修复 checkpoint system 消息编码为数组导致官方模型继续会话报 `System message content must be a string, got array`（issue #36）；system root 输出字符串，旧会话用 Magpie 模型发送一轮即可重写 |

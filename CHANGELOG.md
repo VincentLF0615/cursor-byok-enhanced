@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.43 — 2026-12-20
+
+- **改进（issue #44：Auto-Review 官方分类器偶发超时后直接转人工，失败类型与来源不可区分）**：
+  - **可配置超时**：`AutoReviewConfig` 新增 `officialTimeoutSeconds` / `magpieTimeoutSeconds`（默认 15 秒，允许 5–120 秒）；官方分类器由此前「发送 / 读响应体」两段各 10 秒改为单次总 deadline 覆盖发送与读取，超时错误记录阶段（`request` / `response`）与耗时；本地分类端点沿用 `magpieTimeoutSeconds`。
+  - **失败分类**：`ClassifyFailure` 区分超时（含阶段）、网络错误、鉴权失败（HTTP 401/403）、上游状态（5xx/429/其他）、空响应、响应解码 / 模型输出无效、分类器返回 `Result::Error` 与本地配置错误。`review_call` 失败日志新增 `source` / `error_kind` / `stage` / `elapsed_ms` / `attempts` / `fallback_used` / `backup_error_kind`；手动审批 reason 改为写明分类来源、失败类型与耗时（例：`Auto-Review Cursor 官方分类器超时（上限 15 秒，已等待 15.0s），请手动审批。`），鉴权失败附带「可在控制台将分类器切换为 Magpie 模型」提示；官方明确拒绝仍原样保留 `block_reason`。
+  - **瞬时失败重试一次**：`retryOnce`（默认开启）对超时、网络错误、5xx/429、空响应与无效响应重发一次同样的只读分类 RPC（`attempt_index` 递增为 1），不重放会话、不重复执行工具；鉴权失败、配置错误与明确 ALLOW/BLOCK 结论不重试。
+  - **备用审核**：`backup { enabled, model }`（默认关闭，需显式启用并指定模型）。仅在官方分类器超时 / 网络错误 / 5xx / 空响应 / 无效响应 / `Result::Error` 等未给出结论时，改用指定 Magpie 模型复核同一分类载荷；官方明确的 ALLOW/BLOCK 保留原判不触发备用；备用也失败仍按 fail-closed 转手动审批，reason 同时写明主 / 备失败摘要；备用给出的 BLOCK 在 reason 前缀「备用审核（Magpie 模型复核）」。
+  - 桌面端 Control API（`GET/PUT /__byok-api__/api/settings/auto-review`）自动兼容新字段；`set_auto_review_settings` 校验超时范围（5–120 秒）与备用模型必填；旧 `effective.json`（仅 `mode`/`model`）按默认值加载；集成测试通过 `router_with_agent_review(..., Some(upstream))` 把官方分类器指向本地假上游。
+- **测试**：新增官方响应超过超时阈值（1 秒上限对照 1.2 秒延迟，调高到 5 秒后成功）、明确拒绝不重试不触发备用、超时重试一次后转备用、备用审核超时转人工、401 不重试不备用、瞬时 503/502 重试一次并携带 `attempt_index=1`、配置默认/校验/序列化、失败分类与审批原因文本等用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全部通过。
+- 版本号升至 0.2.43。
+
 ## 0.2.42 — 2026-12-19
 
 - **修复（issue #40：官方与 Magpie 模型共存时，目录回退导致模型偏好丢失、选择器回到 Auto）**：官方共存模式下 `AvailableModels` / `GetUsableModels` 在官方上游失败、返回非 2xx 或合并失败时会回退「只有本地 Magpie 模型」的 200 目录。Cursor/Grok Build 客户端会把该响应当作完整目录：不在目录中的 `aiSettings.modelOverrideDisabled` 条目会被永久过滤删除（关闭过的官方模型再次出现），上次选中的官方模型不在目录时读取会回退 `default`（Auto）。

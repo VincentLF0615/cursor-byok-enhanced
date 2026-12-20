@@ -598,6 +598,7 @@ impl Store {
         mut settings: crate::cursor::services::auto_review::AutoReviewConfig,
     ) -> Result<crate::cursor::services::auto_review::AutoReviewConfig> {
         settings.model = settings.model.trim().to_owned();
+        settings.backup.model = settings.backup.model.trim().to_owned();
         if settings.mode == crate::cursor::services::auto_review::AutoReviewMode::Magpie
             && settings.model.is_empty()
         {
@@ -605,6 +606,7 @@ impl Store {
                 "Auto-Review classifier model is required when using Magpie".into(),
             ));
         }
+        settings.validate()?;
         let value_json = serde_json::to_string(&settings)?;
         let _write = self.writes.lock().await;
         sqlx::query(
@@ -872,6 +874,31 @@ mod tests {
             .set_auto_review_settings(AutoReviewConfig {
                 mode: AutoReviewMode::Magpie,
                 model: String::new(),
+                ..AutoReviewConfig::default()
+            })
+            .await
+            .is_err());
+        assert!(store
+            .set_auto_review_settings(AutoReviewConfig {
+                official_timeout_seconds: 4,
+                ..AutoReviewConfig::default()
+            })
+            .await
+            .is_err());
+        assert!(store
+            .set_auto_review_settings(AutoReviewConfig {
+                magpie_timeout_seconds: 121,
+                ..AutoReviewConfig::default()
+            })
+            .await
+            .is_err());
+        assert!(store
+            .set_auto_review_settings(AutoReviewConfig {
+                backup: crate::cursor::services::auto_review::AutoReviewBackupConfig {
+                    enabled: true,
+                    model: "  ".into(),
+                },
+                ..AutoReviewConfig::default()
             })
             .await
             .is_err());
@@ -891,6 +918,7 @@ mod tests {
         let auto = AutoReviewConfig {
             mode: AutoReviewMode::Magpie,
             model: "  model-b  ".into(),
+            ..AutoReviewConfig::default()
         };
         let saved_auto = store.set_auto_review_settings(auto).await.unwrap();
         assert_eq!(saved_auto.model, "model-b");

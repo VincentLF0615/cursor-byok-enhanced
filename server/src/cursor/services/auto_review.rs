@@ -45,14 +45,18 @@ pub const CLASSIFY_AUTO_REVIEW_PATH: &str = "/aiserver.v1.AiService/ClassifyAgen
 const OFFICIAL_CLASSIFIER_URL: &str =
     "https://api2.cursor.sh/aiserver.v1.AiService/ClassifyAgentAutoReview";
 
-/// Shown in Cursor's manual approval card when classification fails. Matches
-/// the client's own fallback text so users see the familiar wording.
+/// Shown in Cursor's manual approval card when classification fails and no
+/// more specific reason could be produced. Matches the client's own fallback
+/// text so users see the familiar wording as a last resort.
 pub const CLASSIFIER_ERROR_REASON: &str =
     "An error occured while classifying this action. Please review manually.";
 const DEFAULT_BLOCK_REASON: &str = "Blocked by Auto-review";
 
-const OFFICIAL_TIMEOUT: Duration = Duration::from_secs(10);
-const MAGPIE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default deadline for one classifier call (official or Magpie). Both are
+/// user-configurable in the bridge console (5–120 seconds).
+pub const DEFAULT_CLASSIFIER_TIMEOUT_SECONDS: u64 = 15;
+pub const MIN_CLASSIFIER_TIMEOUT_SECONDS: u64 = 5;
+pub const MAX_CLASSIFIER_TIMEOUT_SECONDS: u64 = 120;
 const MAGPIE_MAX_OUTPUT_TOKENS: u64 = 2048;
 const MAGPIE_MAX_OUTPUT_CHARS: usize = 16 * 1024;
 
@@ -88,12 +92,43 @@ pub enum AutoReviewMode {
     Magpie,
 }
 
+/// Optional fallback classifier: when enabled, an official classifier call
+/// that ends without a verdict (timeout, network error, 5xx, empty response)
+/// is reviewed by the named Magpie model instead of going straight to manual
+/// approval. Explicit official verdicts (ALLOW / BLOCK) are never replaced.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct AutoReviewConfig {
-    #[serde(default)]
-    pub mode: AutoReviewMode,
-    #[serde(default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AutoReviewBackupConfig {
+    pub enabled: bool,
     pub model: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AutoReviewConfig {
+    pub mode: AutoReviewMode,
+    pub model: String,
+    /// Deadline for one official classifier call (send request + read body).
+    pub official_timeout_seconds: u64,
+    /// Deadline for one Magpie classifier call (including a backup review).
+    pub magpie_timeout_seconds: u64,
+    /// Retry a transient classifier failure once. Only the read-only classify
+    /// RPC is repeated; the tool call and the conversation are never replayed.
+    pub retry_once: bool,
+    pub backup: AutoReviewBackupConfig,
+}
+
+impl Default for AutoReviewConfig {
+    fn default() -> Self {
+        Self {
+            mode: AutoReviewMode::default(),
+            model: String::new(),
+            official_timeout_seconds: DEFAULT_CLASSIFIER_TIMEOUT_SECONDS,
+            magpie_timeout_seconds: DEFAULT_CLASSIFIER_TIMEOUT_SECONDS,
+            retry_once: true,
+            backup: AutoReviewBackupConfig::default(),
+        }
+    }
 }
 
 impl AutoReviewConfig {
@@ -111,15 +146,70 @@ impl AutoReviewConfig {
             "official"
         }
     }
+
+    /// Deadline for one official classifier call, clamped to a positive range
+    /// so a hand-edited settings file cannot disable the timeout. Stored
+    /// settings are validated to 5–120 seconds; smaller test values still work.
+    pub fn official_timeout(&self) -> Duration {
+        Duration::from_secs(clamp_classifier_timeout(self.official_timeout_seconds))
+    }
+
+    /// Deadline for one Magpie classifier call, clamped like the official one.
+    pub fn magpie_timeout(&self) -> Duration {
+        Duration::from_secs(clamp_classifier_timeout(self.magpie_timeout_seconds))
+    }
+
+    /// Backup Magpie model used after an inconclusive official classifier
+    /// failure. Only meaningful when the official classifier is the primary
+    /// one and backup review is explicitly enabled with a model.
+    pub fn backup_model(&self) -> Option<&str> {
+        if self.local() || !self.backup.enabled {
+            return None;
+        }
+        let model = self.backup.model.trim();
+        if model.is_empty() {
+            None
+        } else {
+            Some(model)
+        }
+    }
+
+    /// Rejects values the runtime would otherwise clamp silently, and a backup
+    /// review without a model.
+    pub fn validate(&self) -> Result<()> {
+        for (label, seconds) in [
+            ("official", self.official_timeout_seconds),
+            ("Magpie", self.magpie_timeout_seconds),
+        ] {
+            if !(MIN_CLASSIFIER_TIMEOUT_SECONDS..=MAX_CLASSIFIER_TIMEOUT_SECONDS).contains(&seconds)
+            {
+                return Err(Error::Config(format!(
+                    "Auto-Review {label} timeout must be {MIN_CLASSIFIER_TIMEOUT_SECONDS}-{MAX_CLASSIFIER_TIMEOUT_SECONDS} seconds"
+                )));
+            }
+        }
+        if self.backup.enabled && self.backup.model.trim().is_empty() {
+            return Err(Error::Config(
+                "Auto-Review backup model is required when backup review is enabled".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
-/// Shared runtime state: the startup config and a Cursor HTTP client pool for
-/// the official classifier. Cloned into the transport registry and the API
-/// handler; the config is only written before serving.
+fn clamp_classifier_timeout(seconds: u64) -> u64 {
+    seconds.clamp(1, MAX_CLASSIFIER_TIMEOUT_SECONDS)
+}
+
+/// Shared runtime state: the startup config, a Cursor HTTP client pool for the
+/// official classifier and its endpoint URL (overridable in integration
+/// tests). Cloned into the transport registry and the API handler; the config
+/// is only written before serving.
 #[derive(Clone)]
 pub struct AutoReviewState {
     config: Arc<RwLock<AutoReviewConfig>>,
     clients: NetworkClients,
+    official_url: Arc<RwLock<String>>,
 }
 
 impl AutoReviewState {
@@ -127,6 +217,7 @@ impl AutoReviewState {
         Self {
             config: Arc::new(RwLock::new(AutoReviewConfig::default())),
             clients: NetworkClients::new(store),
+            official_url: Arc::new(RwLock::new(OFFICIAL_CLASSIFIER_URL.to_owned())),
         }
     }
 
@@ -140,6 +231,19 @@ impl AutoReviewState {
 
     pub fn clients(&self) -> NetworkClients {
         self.clients.clone()
+    }
+
+    pub fn official_url(&self) -> String {
+        self.official_url.read().clone()
+    }
+
+    /// Points official classifier calls at an explicit base URL. Integration
+    /// tests use this to stand in a local fake upstream; production wiring
+    /// keeps Cursor's api2 endpoint.
+    #[doc(hidden)]
+    pub fn set_official_base(&self, base: impl AsRef<str>) {
+        let base = base.as_ref().trim_end_matches('/');
+        *self.official_url.write() = format!("{base}{CLASSIFY_AUTO_REVIEW_PATH}");
     }
 }
 
@@ -188,6 +292,282 @@ impl ReviewDecision {
             },
         }
     }
+}
+
+/// Which classifier produced (or failed to produce) a verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassifySource {
+    Official,
+    Magpie,
+    BackupMagpie,
+}
+
+impl ClassifySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Magpie => "magpie",
+            Self::BackupMagpie => "backup-magpie",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Official => "Cursor 官方分类器",
+            Self::Magpie => "Magpie 分类器",
+            Self::BackupMagpie => "备用 Magpie 分类器",
+        }
+    }
+}
+
+/// Why a classifier call produced no verdict. `Success(Allow)` and
+/// `Success(Block)` are verdicts, not failures; only failures reach this type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClassifyFailure {
+    /// The call exceeded its single overall deadline. `stage` is "request"
+    /// (waiting for the response headers), "response" (reading the body) or
+    /// "classifier" (the whole Magpie model call).
+    Timeout {
+        stage: &'static str,
+        limit_seconds: u64,
+    },
+    /// Connection/network error while sending or reading the response.
+    Transport(String),
+    /// Official upstream rejected the credentials (HTTP 401/403).
+    Auth { status: u16 },
+    /// Official upstream answered with a non-success HTTP status.
+    Upstream { status: u16, detail: String },
+    /// The response carried no classifier result at all.
+    EmptyResponse,
+    /// The response could not be decoded or the model output made no sense.
+    Malformed(String),
+    /// The classifier itself answered with an error result (no verdict).
+    Reported(String),
+    /// Local configuration problem (unknown model, unreadable store).
+    Config(String),
+}
+
+impl ClassifyFailure {
+    /// Stable low-cardinality tag for logs and diagnostics.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Timeout { .. } => "timeout",
+            Self::Transport(_) => "network",
+            Self::Auth { .. } => "auth",
+            Self::Upstream { .. } => "upstream_status",
+            Self::EmptyResponse => "empty_response",
+            Self::Malformed(_) => "malformed_response",
+            Self::Reported(_) => "classifier_error",
+            Self::Config(_) => "config",
+        }
+    }
+
+    /// Timeout stage, empty for non-timeout failures.
+    pub fn stage(&self) -> &'static str {
+        match self {
+            Self::Timeout { stage, .. } => stage,
+            _ => "",
+        }
+    }
+
+    /// Whether repeating the same read-only classify RPC could succeed.
+    /// Authentication and configuration failures are not transient.
+    pub fn retryable(&self) -> bool {
+        match self {
+            Self::Timeout { .. }
+            | Self::Transport(_)
+            | Self::EmptyResponse
+            | Self::Malformed(_)
+            | Self::Reported(_) => true,
+            Self::Upstream { status, .. } => *status == 429 || (500..=599).contains(status),
+            Self::Auth { .. } | Self::Config(_) => false,
+        }
+    }
+
+    /// Whether the backup classifier may review instead of failing closed.
+    /// Explicit verdicts never enter this branch; authentication and local
+    /// configuration failures are not "temporarily unavailable".
+    pub fn backup_eligible(&self) -> bool {
+        !matches!(self, Self::Auth { .. } | Self::Config(_))
+    }
+}
+
+impl std::fmt::Display for ClassifyFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout {
+                stage,
+                limit_seconds,
+            } => write!(
+                formatter,
+                "Auto-Review classifier timed out (stage={stage}, limit={limit_seconds}s)"
+            ),
+            Self::Transport(detail) => {
+                write!(formatter, "Auto-Review classifier network error: {detail}")
+            }
+            Self::Auth { status } => write!(
+                formatter,
+                "Auto-Review classifier authentication failed (status={status})"
+            ),
+            Self::Upstream { status, detail } => write!(
+                formatter,
+                "Auto-Review classifier upstream status {status}: {detail}"
+            ),
+            Self::EmptyResponse => {
+                write!(formatter, "Auto-Review classifier returned no result")
+            }
+            Self::Malformed(detail) => write!(
+                formatter,
+                "Auto-Review classifier returned an invalid response: {detail}"
+            ),
+            Self::Reported(detail) => {
+                write!(
+                    formatter,
+                    "Auto-Review classifier reported an error: {detail}"
+                )
+            }
+            Self::Config(detail) => {
+                write!(
+                    formatter,
+                    "Auto-Review classifier configuration error: {detail}"
+                )
+            }
+        }
+    }
+}
+
+/// One failed classifier call: its source, typed failure, how long it took and
+/// how many attempts the primary classifier made before giving up.
+#[derive(Clone, Debug)]
+pub struct ClassifyError {
+    pub source: ClassifySource,
+    pub failure: ClassifyFailure,
+    pub elapsed: Duration,
+    pub attempts: u32,
+}
+
+impl std::fmt::Display for ClassifyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source = self.source.as_str();
+        match &self.failure {
+            ClassifyFailure::Timeout {
+                stage,
+                limit_seconds,
+            } => write!(
+                formatter,
+                "Auto-Review classifier timed out (source={source}, stage={stage}, limit={limit_seconds}s, elapsed={:.1}s, attempts={})",
+                self.elapsed.as_secs_f64(),
+                self.attempts
+            ),
+            ClassifyFailure::Transport(detail) => write!(
+                formatter,
+                "Auto-Review classifier network error (source={source}, elapsed={:.1}s): {detail}",
+                self.elapsed.as_secs_f64()
+            ),
+            ClassifyFailure::Auth { status } => write!(
+                formatter,
+                "Auto-Review classifier authentication failed (source={source}, status={status})"
+            ),
+            ClassifyFailure::Upstream { status, detail } => write!(
+                formatter,
+                "Auto-Review classifier upstream status {status} (source={source}, elapsed={:.1}s): {detail}",
+                self.elapsed.as_secs_f64()
+            ),
+            ClassifyFailure::EmptyResponse => write!(
+                formatter,
+                "Auto-Review classifier returned no result (source={source}, elapsed={:.1}s)",
+                self.elapsed.as_secs_f64()
+            ),
+            ClassifyFailure::Malformed(detail) => write!(
+                formatter,
+                "Auto-Review classifier returned an invalid response (source={source}, elapsed={:.1}s): {detail}",
+                self.elapsed.as_secs_f64()
+            ),
+            ClassifyFailure::Reported(detail) => write!(
+                formatter,
+                "Auto-Review classifier reported an error (source={source}, elapsed={:.1}s): {detail}",
+                self.elapsed.as_secs_f64()
+            ),
+            ClassifyFailure::Config(detail) => write!(
+                formatter,
+                "Auto-Review classifier configuration error (source={source}): {detail}"
+            ),
+        }
+    }
+}
+
+impl ClassifyError {
+    /// Short Chinese description of the failure: source, kind and elapsed time.
+    fn describe(&self) -> String {
+        let source = self.source.label();
+        let elapsed = format!("{:.1}s", self.elapsed.as_secs_f64());
+        match &self.failure {
+            ClassifyFailure::Timeout { limit_seconds, .. } => {
+                format!("{source}超时（上限 {limit_seconds} 秒，已等待 {elapsed}）")
+            }
+            ClassifyFailure::Transport(_) => format!("{source}网络错误（{elapsed}）"),
+            ClassifyFailure::Auth { status } => {
+                format!("{source}鉴权失败（HTTP {status}，{elapsed}）")
+            }
+            ClassifyFailure::Upstream { status, .. } => {
+                format!("{source}暂时不可用（HTTP {status}，{elapsed}）")
+            }
+            ClassifyFailure::EmptyResponse => format!("{source}未返回结论（{elapsed}）"),
+            ClassifyFailure::Malformed(_) => format!("{source}返回无效响应（{elapsed}）"),
+            ClassifyFailure::Reported(_) => format!("{source}未能给出结论（{elapsed}）"),
+            ClassifyFailure::Config(_) => format!("{source}配置错误（{elapsed}）"),
+        }
+    }
+}
+
+/// Final failure of `classify`: the primary classifier gave up (after its
+/// optional retry) and either no backup was configured or the backup failed
+/// too. Always maps to a manual approval (fail-closed).
+#[derive(Clone, Debug)]
+pub struct ClassifyFailureSummary {
+    pub primary: ClassifyError,
+    pub backup: Option<ClassifyError>,
+}
+
+impl ClassifyFailureSummary {
+    /// Manual approval reason shown by the client. Names the classifier
+    /// source, failure kind and elapsed time instead of one generic sentence.
+    pub fn manual_reason(&self) -> String {
+        if let Some(backup) = &self.backup {
+            return format!(
+                "Auto-Review {}；{}，请手动审批。",
+                self.primary.describe(),
+                backup.describe()
+            );
+        }
+        let mut reason = format!("Auto-Review {}，请手动审批。", self.primary.describe());
+        if matches!(self.primary.failure, ClassifyFailure::Auth { .. }) {
+            reason.push_str("可在控制台将分类器切换为 Magpie 模型。");
+        }
+        reason
+    }
+}
+
+/// A verdict reached by the primary classifier or by the backup classifier.
+#[derive(Clone, Debug)]
+pub struct ClassifyDecision {
+    pub result: pb::SmartModeClassifierResult,
+    pub source: ClassifySource,
+    /// Total time including retries and a backup review when used.
+    pub elapsed: Duration,
+    /// Number of attempts the primary classifier made.
+    pub attempts: u32,
+    /// Official classifier's own reported duration, when present.
+    pub server_ms: Option<u32>,
+    /// Primary failure that was rescued by the backup classifier.
+    pub fallback: Option<Box<ClassifyError>>,
+}
+
+/// Result of one classifier call plus the upstream-reported duration.
+#[derive(Clone, Debug)]
+pub struct ClassifierReply {
+    pub result: pb::SmartModeClassifierResult,
+    pub server_ms: Option<u32>,
 }
 
 /// Builds the per-turn context from the hydrated `RequestContext`. Returns
@@ -637,8 +1017,12 @@ pub fn build_args(
     })
 }
 
-/// Runs the configured classifier. `Err` means no decision was produced; the
-/// caller maps that to a manual approval (fail-closed).
+/// Runs the configured classifier. A transient failure retries the same
+/// read-only classify RPC once when `retryOnce` is enabled; an official
+/// classifier call that still ends without a verdict is reviewed by the
+/// backup Magpie model when the backup review is explicitly enabled. `Err`
+/// means no decision was produced; the caller maps that to a manual approval
+/// (fail-closed).
 pub async fn classify(
     state: &AutoReviewState,
     provider: Arc<dyn Provider>,
@@ -646,35 +1030,171 @@ pub async fn classify(
     headers: &[(String, String)],
     args: &pb::SmartModeClassifierArgs,
     workspace_paths: &[String],
-) -> Result<pb::SmartModeClassifierResult> {
+) -> std::result::Result<ClassifyDecision, ClassifyFailureSummary> {
+    let started = Instant::now();
     let config = state.config();
-    if config.local() {
-        classify_magpie(provider, store, config.model.trim(), args, workspace_paths).await
+    let local = config.local();
+    let primary_source = if local {
+        ClassifySource::Magpie
     } else {
-        classify_official(&state.clients(), headers, args, workspace_paths).await
+        ClassifySource::Official
+    };
+    let max_attempts = if config.retry_once { 2 } else { 1 };
+    let clients = state.clients();
+    let official_url = state.official_url();
+    let mut attempts = 0u32;
+    let primary = loop {
+        attempts += 1;
+        let attempt_started = Instant::now();
+        let reply = if local {
+            classify_magpie(
+                provider.clone(),
+                store,
+                config.model.trim(),
+                args,
+                workspace_paths,
+                config.magpie_timeout(),
+            )
+            .await
+        } else {
+            classify_official(
+                &clients,
+                &official_url,
+                headers,
+                args,
+                workspace_paths,
+                config.official_timeout(),
+                attempts - 1,
+            )
+            .await
+        };
+        match reply {
+            Ok(reply) => break Ok((reply, attempts)),
+            Err(failure) => {
+                let error = ClassifyError {
+                    source: primary_source,
+                    failure,
+                    elapsed: attempt_started.elapsed(),
+                    attempts,
+                };
+                if attempts < max_attempts && error.failure.retryable() {
+                    tracing::warn!(
+                        source = primary_source.as_str(),
+                        tool_call_id = args.tool_call_id.as_str(),
+                        error_kind = error.failure.kind(),
+                        stage = error.failure.stage(),
+                        attempt = attempts,
+                        elapsed_ms = error.elapsed.as_millis() as u64,
+                        error = %error,
+                        "auto review classifier retrying after transient failure"
+                    );
+                    continue;
+                }
+                break Err(error);
+            }
+        }
+    };
+    match primary {
+        Ok((reply, attempts)) => Ok(ClassifyDecision {
+            result: reply.result,
+            source: primary_source,
+            elapsed: started.elapsed(),
+            attempts,
+            server_ms: reply.server_ms,
+            fallback: None,
+        }),
+        Err(primary) => {
+            if let Some(model) = config.backup_model() {
+                if primary.failure.backup_eligible() {
+                    tracing::warn!(
+                        source = primary.source.as_str(),
+                        tool_call_id = args.tool_call_id.as_str(),
+                        error_kind = primary.failure.kind(),
+                        elapsed_ms = primary.elapsed.as_millis() as u64,
+                        attempts = primary.attempts,
+                        backup_model = model,
+                        "auto review classifier failed; trying backup Magpie classifier"
+                    );
+                    let backup_started = Instant::now();
+                    match classify_magpie(
+                        provider,
+                        store,
+                        model,
+                        args,
+                        workspace_paths,
+                        config.magpie_timeout(),
+                    )
+                    .await
+                    {
+                        Ok(reply) => {
+                            return Ok(ClassifyDecision {
+                                result: reply.result,
+                                source: ClassifySource::BackupMagpie,
+                                elapsed: started.elapsed(),
+                                attempts: primary.attempts,
+                                server_ms: reply.server_ms,
+                                fallback: Some(Box::new(primary)),
+                            });
+                        }
+                        Err(failure) => {
+                            let backup = ClassifyError {
+                                source: ClassifySource::BackupMagpie,
+                                failure,
+                                elapsed: backup_started.elapsed(),
+                                attempts: 1,
+                            };
+                            tracing::warn!(
+                                source = backup.source.as_str(),
+                                tool_call_id = args.tool_call_id.as_str(),
+                                error_kind = backup.failure.kind(),
+                                stage = backup.failure.stage(),
+                                elapsed_ms = backup.elapsed.as_millis() as u64,
+                                error = %backup,
+                                "auto review backup classifier failed"
+                            );
+                            return Err(ClassifyFailureSummary {
+                                primary,
+                                backup: Some(backup),
+                            });
+                        }
+                    }
+                }
+            }
+            Err(ClassifyFailureSummary {
+                primary,
+                backup: None,
+            })
+        }
     }
 }
 
 /// Calls Cursor's official classifier with the user's own credentials. The
 /// bridge proxy forwards this RPC for direct client calls; the run loop calls
-/// it the same way so subscribed users get the official service.
+/// it the same way so subscribed users get the official service. The single
+/// deadline covers sending the request and reading the response body.
+#[allow(clippy::too_many_arguments)]
 pub async fn classify_official(
     clients: &NetworkClients,
+    url: &str,
     headers: &[(String, String)],
     args: &pb::SmartModeClassifierArgs,
     workspace_paths: &[String],
-) -> Result<pb::SmartModeClassifierResult> {
-    let started = Instant::now();
+    timeout: Duration,
+    attempt_index: u32,
+) -> std::result::Result<ClassifierReply, ClassifyFailure> {
     let request = ai::ClassifyAgentAutoReviewRequest {
         args: Some(args.clone()),
-        attempt_index: Some(0),
+        attempt_index: Some(attempt_index),
         mode: Some("enforce".into()),
         workspace_paths: workspace_paths.to_vec(),
         caller_records_classifier_call: None,
     };
-    let client = clients.cursor_client().await?;
+    let client = clients
+        .cursor_client()
+        .await
+        .map_err(|error| ClassifyFailure::Config(error.to_string()))?;
     let mut builder = client
-        .post(OFFICIAL_CLASSIFIER_URL)
+        .post(url)
         .header("content-type", "application/proto")
         .header("connect-protocol-version", "1");
     for (name, value) in headers {
@@ -686,35 +1206,76 @@ pub async fn classify_official(
         }
         builder = builder.header(name, value);
     }
-    let response = tokio::time::timeout(
-        OFFICIAL_TIMEOUT,
-        builder.body(request.encode_to_vec()).send(),
-    )
-    .await
-    .map_err(|_| Error::Provider("Auto-Review classifier timed out".into()))??;
+    let limit_seconds = timeout.as_secs();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let response =
+        match tokio::time::timeout_at(deadline, builder.body(request.encode_to_vec()).send()).await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => return Err(ClassifyFailure::Transport(error.to_string())),
+            Err(_) => {
+                return Err(ClassifyFailure::Timeout {
+                    stage: "request",
+                    limit_seconds,
+                })
+            }
+        };
     let status = response.status();
-    let body = tokio::time::timeout(OFFICIAL_TIMEOUT, response.bytes())
-        .await
-        .map_err(|_| Error::Provider("Auto-Review classifier response timed out".into()))??;
+    let body = match tokio::time::timeout_at(deadline, response.bytes()).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(error)) => return Err(ClassifyFailure::Transport(error.to_string())),
+        Err(_) => {
+            return Err(ClassifyFailure::Timeout {
+                stage: "response",
+                limit_seconds,
+            })
+        }
+    };
     if !status.is_success() {
+        let code = status.as_u16();
+        if matches!(code, 401 | 403) {
+            return Err(ClassifyFailure::Auth { status: code });
+        }
         let detail = String::from_utf8_lossy(&body);
         let detail = detail.chars().take(300).collect::<String>();
-        return Err(Error::Provider(format!(
-            "Auto-Review classifier upstream status {status}: {detail}"
-        )));
+        return Err(ClassifyFailure::Upstream {
+            status: code,
+            detail,
+        });
     }
-    let response = ai::ClassifyAgentAutoReviewResponse::decode(body.as_ref())?;
-    let result = response
-        .result
-        .ok_or_else(|| Error::Provider("Auto-Review classifier returned no result".into()))?;
-    tracing::info!(
-        source = "official",
-        tool_call_id = args.tool_call_id,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        server_ms = response.server_duration_ms.unwrap_or_default(),
-        "auto review classifier call finished"
-    );
-    Ok(result)
+    let response = ai::ClassifyAgentAutoReviewResponse::decode(body.as_ref())
+        .map_err(|error| ClassifyFailure::Malformed(error.to_string()))?;
+    let result = response.result.ok_or(ClassifyFailure::EmptyResponse)?;
+    ensure_verdict(&result)?;
+    Ok(ClassifierReply {
+        result,
+        server_ms: response.server_duration_ms,
+    })
+}
+
+/// Rejects classifier results without a usable verdict: the error variant and
+/// unknown decision values are failed calls (retry / backup review may apply)
+/// rather than an explicit block.
+fn ensure_verdict(
+    result: &pb::SmartModeClassifierResult,
+) -> std::result::Result<(), ClassifyFailure> {
+    match result.result.as_ref() {
+        Some(pb::smart_mode_classifier_result::Result::Success(success))
+            if matches!(
+                pb::SmartModeClassifierDecision::try_from(success.decision),
+                Ok(pb::SmartModeClassifierDecision::Allow | pb::SmartModeClassifierDecision::Block)
+            ) =>
+        {
+            Ok(())
+        }
+        Some(pb::smart_mode_classifier_result::Result::Error(error)) => {
+            Err(ClassifyFailure::Reported(error.error.clone()))
+        }
+        Some(_) => Err(ClassifyFailure::Malformed(
+            "unknown classifier decision".into(),
+        )),
+        None => Err(ClassifyFailure::EmptyResponse),
+    }
 }
 
 /// Serves classification locally with a Magpie model selected in the console.
@@ -724,20 +1285,28 @@ pub async fn classify_magpie(
     model_id: &str,
     args: &pb::SmartModeClassifierArgs,
     workspace_paths: &[String],
-) -> Result<pb::SmartModeClassifierResult> {
-    let started = Instant::now();
+    timeout: Duration,
+) -> std::result::Result<ClassifierReply, ClassifyFailure> {
     // The bridge console names a catalogue model by its model id, while the
     // desktop app selects either a built-in model hash or a plugin model id.
     // Resolve all three forms to what the provider router expects.
     let reference = model_id.trim();
     let model_hash = if reference.starts_with(ADAPTER_ID_PREFIX) {
         reference.to_owned()
-    } else if let Some(model) = store.model(reference).await? {
+    } else if let Some(model) = store
+        .model(reference)
+        .await
+        .map_err(|error| ClassifyFailure::Config(error.to_string()))?
+    {
         model.model_hash
-    } else if let Some(model) = store.model_by_id(reference).await? {
+    } else if let Some(model) = store
+        .model_by_id(reference)
+        .await
+        .map_err(|error| ClassifyFailure::Config(error.to_string()))?
+    {
         model.model_hash
     } else {
-        return Err(Error::Provider(format!(
+        return Err(ClassifyFailure::Config(format!(
             "unknown Auto-Review classifier model: {reference}"
         )));
     };
@@ -770,11 +1339,11 @@ pub async fn classify_magpie(
     let mut text = String::new();
     let collect = async {
         while let Some(event) = stream.next().await {
-            match event? {
+            match event.map_err(|error| ClassifyFailure::Transport(error.to_string()))? {
                 ModelEvent::TextDelta(delta) => {
                     text.push_str(&delta);
                     if text.len() > MAGPIE_MAX_OUTPUT_CHARS {
-                        return Err(Error::Provider(
+                        return Err(ClassifyFailure::Malformed(
                             "Auto-Review classifier model output exceeded the size limit".into(),
                         ));
                     }
@@ -783,20 +1352,19 @@ pub async fn classify_magpie(
                 _ => {}
             }
         }
-        Ok::<(), Error>(())
+        Ok::<(), ClassifyFailure>(())
     };
-    tokio::time::timeout(MAGPIE_TIMEOUT, collect)
+    tokio::time::timeout(timeout, collect)
         .await
-        .map_err(|_| Error::Provider("Auto-Review classifier timed out".into()))??;
+        .map_err(|_| ClassifyFailure::Timeout {
+            stage: "classifier",
+            limit_seconds: timeout.as_secs(),
+        })??;
     let result = parse_prompt_result(&text)?;
-    tracing::info!(
-        source = "magpie",
-        model = model_id,
-        tool_call_id = args.tool_call_id,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "auto review classifier call finished"
-    );
-    Ok(result)
+    Ok(ClassifierReply {
+        result,
+        server_ms: None,
+    })
 }
 
 fn classifier_prompt(args: &pb::SmartModeClassifierArgs, workspace_paths: &[String]) -> String {
@@ -844,22 +1412,24 @@ fn classifier_prompt(args: &pb::SmartModeClassifierArgs, workspace_paths: &[Stri
     prompt
 }
 
-fn parse_prompt_result(text: &str) -> Result<pb::SmartModeClassifierResult> {
+fn parse_prompt_result(
+    text: &str,
+) -> std::result::Result<pb::SmartModeClassifierResult, ClassifyFailure> {
     let trimmed = text.trim();
     let json_start = trimmed.find('{');
     let json_end = trimmed.rfind('}');
     let (Some(start), Some(end)) = (json_start, json_end) else {
-        return Err(Error::Provider(
+        return Err(ClassifyFailure::Malformed(
             "Auto-Review classifier returned no JSON decision".into(),
         ));
     };
     if end < start {
-        return Err(Error::Provider(
+        return Err(ClassifyFailure::Malformed(
             "Auto-Review classifier returned malformed JSON".into(),
         ));
     }
     let parsed: Value = serde_json::from_str(&trimmed[start..=end]).map_err(|error| {
-        Error::Provider(format!(
+        ClassifyFailure::Malformed(format!(
             "Auto-Review classifier returned invalid JSON: {error}"
         ))
     })?;
@@ -879,7 +1449,7 @@ fn parse_prompt_result(text: &str) -> Result<pb::SmartModeClassifierResult> {
         Some("BLOCK") => Ok(block_result(
             reason.as_deref().unwrap_or(DEFAULT_BLOCK_REASON),
         )),
-        other => Err(Error::Provider(format!(
+        other => Err(ClassifyFailure::Malformed(format!(
             "Auto-Review classifier returned an unknown decision: {}",
             other.unwrap_or("missing")
         ))),
@@ -984,10 +1554,163 @@ mod tests {
         let mut config = AutoReviewConfig {
             mode: AutoReviewMode::Magpie,
             model: String::new(),
+            ..AutoReviewConfig::default()
         };
         assert!(!config.local());
         config.model = "group/opus".into();
         assert!(config.local());
+    }
+
+    #[test]
+    fn auto_review_config_defaults_keep_legacy_settings_valid() {
+        let config = AutoReviewConfig::default();
+        assert_eq!(config.official_timeout_seconds, 15);
+        assert_eq!(config.magpie_timeout_seconds, 15);
+        assert!(config.retry_once);
+        assert!(!config.backup.enabled);
+        assert_eq!(config.official_timeout(), Duration::from_secs(15));
+        assert_eq!(config.magpie_timeout(), Duration::from_secs(15));
+        // A legacy settings file only carries mode and model.
+        let parsed: AutoReviewConfig =
+            serde_json::from_str(r#"{"mode":"official","model":""}"#).unwrap();
+        assert_eq!(parsed, config);
+        // New fields round-trip in camelCase for the console and desktop API.
+        let parsed: AutoReviewConfig = serde_json::from_str(
+            r#"{"mode":"official","model":"","officialTimeoutSeconds":30,"magpieTimeoutSeconds":20,"retryOnce":false,"backup":{"enabled":true,"model":"group/backup"}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.official_timeout(), Duration::from_secs(30));
+        assert_eq!(parsed.magpie_timeout(), Duration::from_secs(20));
+        assert!(!parsed.retry_once);
+        assert_eq!(parsed.backup_model(), Some("group/backup"));
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized["officialTimeoutSeconds"], 30);
+        assert_eq!(serialized["retryOnce"], false);
+        assert_eq!(serialized["backup"]["model"], "group/backup");
+    }
+
+    #[test]
+    fn auto_review_config_validates_timeouts_and_backup_model() {
+        let mut config = AutoReviewConfig::default();
+        assert!(config.validate().is_ok());
+        config.official_timeout_seconds = 4;
+        assert!(config.validate().is_err());
+        config.official_timeout_seconds = 121;
+        assert!(config.validate().is_err());
+        config.official_timeout_seconds = 30;
+        config.magpie_timeout_seconds = 0;
+        assert!(config.validate().is_err());
+        config.magpie_timeout_seconds = 15;
+        config.backup.enabled = true;
+        assert!(config.validate().is_err());
+        config.backup.model = "  group/backup  ".into();
+        assert!(config.validate().is_ok());
+        assert_eq!(config.backup_model(), Some("group/backup"));
+        // Backup review only applies when the official classifier is primary.
+        config.mode = AutoReviewMode::Magpie;
+        config.model = "group/opus".into();
+        assert_eq!(config.backup_model(), None);
+        // Out-of-range values never disable the timeout at runtime.
+        let clamped = AutoReviewConfig {
+            official_timeout_seconds: 0,
+            magpie_timeout_seconds: u64::MAX,
+            ..AutoReviewConfig::default()
+        };
+        assert_eq!(clamped.official_timeout(), Duration::from_secs(1));
+        assert_eq!(clamped.magpie_timeout(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn transient_failures_retry_and_only_inconclusive_ones_use_the_backup() {
+        let timeout = ClassifyFailure::Timeout {
+            stage: "request",
+            limit_seconds: 15,
+        };
+        assert!(timeout.retryable());
+        assert!(timeout.backup_eligible());
+        assert_eq!(timeout.kind(), "timeout");
+        assert_eq!(timeout.stage(), "request");
+        assert!(ClassifyFailure::Transport("connection reset".into()).retryable());
+        assert!(ClassifyFailure::EmptyResponse.retryable());
+        assert!(ClassifyFailure::Malformed("bad json".into()).retryable());
+        assert!(ClassifyFailure::Reported("upstream bug".into()).retryable());
+        assert!(ClassifyFailure::Upstream {
+            status: 503,
+            detail: String::new()
+        }
+        .retryable());
+        assert!(ClassifyFailure::Upstream {
+            status: 429,
+            detail: String::new()
+        }
+        .retryable());
+        assert!(!ClassifyFailure::Upstream {
+            status: 400,
+            detail: String::new()
+        }
+        .retryable());
+        assert!(ClassifyFailure::Upstream {
+            status: 400,
+            detail: String::new()
+        }
+        .backup_eligible());
+        let auth = ClassifyFailure::Auth { status: 401 };
+        assert!(!auth.retryable());
+        assert!(!auth.backup_eligible());
+        assert_eq!(auth.kind(), "auth");
+        let config = ClassifyFailure::Config("unknown model".into());
+        assert!(!config.retryable());
+        assert!(!config.backup_eligible());
+    }
+
+    #[test]
+    fn manual_approval_reason_names_source_kind_and_elapsed_time() {
+        let error = |failure| ClassifyError {
+            source: ClassifySource::Official,
+            failure,
+            elapsed: Duration::from_millis(15_040),
+            attempts: 2,
+        };
+        let timeout = ClassifyFailureSummary {
+            primary: error(ClassifyFailure::Timeout {
+                stage: "response",
+                limit_seconds: 15,
+            }),
+            backup: None,
+        };
+        let reason = timeout.manual_reason();
+        assert!(reason.contains("Cursor 官方分类器超时"), "{reason}");
+        assert!(reason.contains("上限 15 秒"), "{reason}");
+        assert!(reason.contains("15.0s"), "{reason}");
+        assert!(reason.ends_with("请手动审批。"), "{reason}");
+
+        let auth = ClassifyFailureSummary {
+            primary: error(ClassifyFailure::Auth { status: 401 }),
+            backup: None,
+        };
+        let reason = auth.manual_reason();
+        assert!(reason.contains("鉴权失败（HTTP 401"), "{reason}");
+        assert!(reason.contains("切换为 Magpie 模型"), "{reason}");
+
+        let both = ClassifyFailureSummary {
+            primary: error(ClassifyFailure::Timeout {
+                stage: "request",
+                limit_seconds: 15,
+            }),
+            backup: Some(ClassifyError {
+                source: ClassifySource::BackupMagpie,
+                failure: ClassifyFailure::Timeout {
+                    stage: "classifier",
+                    limit_seconds: 15,
+                },
+                elapsed: Duration::from_millis(15_020),
+                attempts: 1,
+            }),
+        };
+        let reason = both.manual_reason();
+        assert!(reason.contains("Cursor 官方分类器超时"), "{reason}");
+        assert!(reason.contains("备用 Magpie 分类器超时"), "{reason}");
+        assert!(reason.ends_with("请手动审批。"), "{reason}");
     }
 
     #[test]

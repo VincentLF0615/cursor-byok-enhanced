@@ -204,7 +204,8 @@ impl ToolDispatcher {
 
     /// Runs the Auto-Review classifier for one reviewable call when the client
     /// enabled Auto-Review for this turn. Any classifier failure fails closed
-    /// to a manual approval with a reason.
+    /// to a manual approval with a reason naming the source, failure kind and
+    /// elapsed time instead of one generic sentence.
     async fn review_call(
         &self,
         call: &ToolCall,
@@ -232,17 +233,62 @@ impl ToolDispatcher {
         )
         .await
         {
-            Ok(result) => ReviewDecision::from_result(Some(&result)),
-            Err(error) => {
+            Ok(outcome) => {
+                let review = match ReviewDecision::from_result(Some(&outcome.result)) {
+                    // A backup verdict is still a real verdict; name its
+                    // source so the approval card shows who blocked the call.
+                    ReviewDecision::Block { reason }
+                        if outcome.source == auto_review::ClassifySource::BackupMagpie =>
+                    {
+                        ReviewDecision::Block {
+                            reason: format!("备用审核（Magpie 模型复核）：{reason}"),
+                        }
+                    }
+                    other => other,
+                };
+                tracing::info!(
+                    tool_call_id = call.call_id,
+                    tool = call.name,
+                    source = outcome.source.as_str(),
+                    elapsed_ms = outcome.elapsed.as_millis() as u64,
+                    server_ms = outcome.server_ms.unwrap_or_default(),
+                    attempts = outcome.attempts,
+                    fallback_used = outcome.fallback.is_some(),
+                    fallback_from = outcome
+                        .fallback
+                        .as_ref()
+                        .map(|error| error.failure.kind())
+                        .unwrap_or(""),
+                    "auto review classifier call finished"
+                );
+                review
+            }
+            Err(failure) => {
+                let reason = failure.manual_reason();
                 tracing::warn!(
                     tool_call_id = call.call_id,
                     tool = call.name,
-                    %error,
+                    source = failure.primary.source.as_str(),
+                    error_kind = failure.primary.failure.kind(),
+                    stage = failure.primary.failure.stage(),
+                    elapsed_ms = failure.primary.elapsed.as_millis() as u64,
+                    attempts = failure.primary.attempts,
+                    fallback_used = failure.backup.is_some(),
+                    backup_error_kind = failure
+                        .backup
+                        .as_ref()
+                        .map(|error| error.failure.kind())
+                        .unwrap_or(""),
+                    error = %failure.primary,
+                    backup_error = failure
+                        .backup
+                        .as_ref()
+                        .map(|error| error.to_string())
+                        .unwrap_or_default(),
+                    reason = reason.as_str(),
                     "auto review classifier failed; requiring manual approval"
                 );
-                ReviewDecision::Block {
-                    reason: auto_review::CLASSIFIER_ERROR_REASON.into(),
-                }
+                ReviewDecision::Block { reason }
             }
         };
         match &decision {
@@ -424,6 +470,18 @@ mod tests {
     }
 
     async fn dispatcher_for(decision: &str, reason: &str) -> ToolDispatcher {
+        dispatcher_with_events(Some(vec![
+            ModelEvent::TextStart,
+            ModelEvent::TextDelta(format!(
+                "{{\"decision\":\"{decision}\",\"reason\":\"{reason}\"}}"
+            )),
+            ModelEvent::TextEnd,
+            ModelEvent::Done(FinishReason::Stop),
+        ]))
+        .await
+    }
+
+    async fn dispatcher_with_events(events: Option<Vec<ModelEvent>>) -> ToolDispatcher {
         let store = Store::connect_lite().await.unwrap();
         store
             .replace_bridge_models(&[ModelConfigInput {
@@ -453,19 +511,13 @@ mod tests {
             .await
             .unwrap();
         let provider = Arc::new(StaticProvider {
-            events: Mutex::new(Some(vec![
-                ModelEvent::TextStart,
-                ModelEvent::TextDelta(format!(
-                    "{{\"decision\":\"{decision}\",\"reason\":\"{reason}\"}}"
-                )),
-                ModelEvent::TextEnd,
-                ModelEvent::Done(FinishReason::Stop),
-            ])),
+            events: Mutex::new(events),
         });
         let state = AutoReviewState::new(store.clone());
         state.set_config(AutoReviewConfig {
             mode: AutoReviewMode::Magpie,
             model: "group/classifier".into(),
+            ..AutoReviewConfig::default()
         });
         let (results, _receiver) = tool_call_result::tool_result_channel();
         ToolDispatcher::with_results(
@@ -559,6 +611,30 @@ mod tests {
         assert!(!args.smart_mode_classifier_allowed);
         let approval = args.smart_mode_approval.expect("manual approval");
         assert_eq!(approval.reason, "destroys the workspace");
+        assert_eq!(approval.request_id, "call-1");
+    }
+
+    #[tokio::test]
+    async fn auto_review_failure_reason_names_source_and_kind() {
+        // A stream that ends without a JSON decision is a malformed response
+        // failure; the manual approval card must say so instead of the
+        // client's generic fallback sentence.
+        let dispatcher =
+            dispatcher_with_events(Some(vec![ModelEvent::Done(FinishReason::Stop)])).await;
+        let args = dispatch_shell(&dispatcher).await;
+        assert!(!args.skip_approval);
+        assert!(!args.smart_mode_classifier_allowed);
+        let approval = args.smart_mode_approval.expect("manual approval");
+        assert!(
+            approval.reason.contains("Magpie 分类器返回无效响应"),
+            "{}",
+            approval.reason
+        );
+        assert!(
+            approval.reason.contains("请手动审批"),
+            "{}",
+            approval.reason
+        );
         assert_eq!(approval.request_id, "call-1");
     }
 

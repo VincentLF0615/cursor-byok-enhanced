@@ -57,6 +57,11 @@ pub fn router_with_agent_review(
 ) -> Result<Router> {
     registry.set_auto_review(auto_review);
     registry.set_agent_review(agent_review);
+    // The official classifier shares the Cursor upstream base so integration
+    // tests can point both forwarding and classification at a local fake.
+    if let Some(upstream) = upstream.as_deref() {
+        registry.auto_review().set_official_base(upstream);
+    }
     let proxy = match upstream {
         Some(upstream) => CursorProxy::with_upstream(clients, upstream),
         None => CursorProxy::cursor(clients),
