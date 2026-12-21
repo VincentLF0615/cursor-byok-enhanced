@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.50 — 2026-12-21
+
+- **修复（issue #50：经桥接点击「AI 生成提交信息」稳定 `HTTP 525`）**：
+  - **根因**：提交设置为空 `model_id`（直连）时，`commit_message::forward_direct` 错误复用 Tab 设置 `tab_settings().service_url()`；默认 `TabMode::Public` 指向公共 Tab 服务 `https://tab.leokun.cn`，`WriteGitCommitMessage` 被发往该主机并得到 Cloudflare 525（实测 `tab.leokun.cn` 的 `/` 与 `WriteGitCommitMessage` 均返回 525），而 Cursor 官方客户端直连 `api2.cursor.sh` 正常。公共 Tab 服务只应服务 Tab/CPP 端点。
+  - **修复**：`forward_direct` 直接调用 `proxy::forward`，遵循代理写入的 `x-server-upstream-url` 回到原始 Cursor 主机（无头模式回退 `CursorProxy` 上游）；转发日志新增 `upstream_host`（不含 query 与凭据）便于识别转发目标。
+  - **测试**：`server/tests/commit_message.rs` 新增直连转发用例（空 `model_id` + 不可达的 Custom Tab 设置，请求仍命中假 Cursor 上游并原样返回响应）。
+- **修复（issue #48：Fork 含图片历史的会话后纯文本追问失败，`Cursor message is missing image`）**：
+  - **根因**：Cursor 客户端在 checkpoint root 消息中把 AI-SDK 图片字节序列化为 `{"type":"image","image":{"__type":"Uint8Array","hex":"..."},"mimeType":"image/..."}`；引擎 `messages::decode` 只接受 `image` 为 base64 字符串，`required_string(part, "image")` 对对象返回 `None` 并报 `Cursor message is missing image`。图片本体内联在 hex 中，客户端已传、并非 blob 缺失；引擎自己写的 checkpoint 用 base64 字符串形态，所以原会话自写自读正常，Fork 后分支首次以 BYOK 模型水合客户端原始 root 消息时触发。首次尝试约 20 秒来自 243 条 root 的串行 KV GET，之后 blob 命中本地 `bridge.db` 缓存，重试约 8 ms 在同一条消息上再次失败。
+  - **解码兼容**：`decode.rs` 支持 `Uint8Array` hex（含 `__type`/裸 `hex`）、data URL、旧 base64 字符串、`data` 字段（base64/Uint8Array/字节数组）及 `mimeType`/`mediaType` 回退；无法解码返回带 part 序号与编码类型的 `Error::Attachment`，不静默丢图、不记录图片正文。编码端保持 base64 字符串输出，避免破坏已发布 checkpoint 前缀。
+  - **工具结果图片**：`decode_tool_result` 解析 `experimental_content` 中的图片到 `provider_parts`；`ToolResultContent.provider_parts` 仅在非空时随消息持久化，`encode.rs` 按 `{"type":"image","data":base64,"mimeType":...}` 写回 `experimental_content`（无图片时保持原文本形态）；旧版已持久化、缺少 `provider_parts` 的同一工具结果消息在导入时一次性补全（其余字段必须一致，真正的内容冲突仍拒绝）。补解码↔编码往返测试。
+  - **prepare 诊断**：`hydrate_messages` 失败时记录 `root_message_index`（1 起）、`blob_id`、`part_index`、`image_encoding`、`lookup_result`（`client_missing` / `timeout` / `client_error` / `decode_failed`）与 `timeout_ms`；`compile/images.rs` 记录 `message_id`、`image_index`、`image_reference`（`data` / `blob_id` / `blob_id_with_data` / `missing`）、`lookup_result`（`client_missing` / `timeout` / `client_omitted` / `empty` / `found`）与 `mime_type`；不记录图片字节或正文；故障日志用 `error` 级以保留在轻量模式。
+  - **缺失引用重试与错误收口**：`BlobSynchronizer::get_with_retry` 在客户端返回缺失（`None`）时 250ms 后重试一次，超时/哈希不匹配/客户端错误不重试；`GET_TIMEOUT` 超时单列 `Error::BlobTimeout`（记录 `timeout_ms`，映射 `unavailable`）；历史 root 消息缺失或历史图片不可解码返回 `Error::Attachment` → Connect `failed_precondition`（非重试，避免对同一不可恢复错误自动重试 4 次），错误文本指出 root 消息序号、Blob 与需处理的附件；当前轮 `SelectedImage` 缺 blob/缺 payload 仍为 `invalid_argument`，错误文本附 message id / image index / Blob 提示。
+  - **测试**：`messages/tests.rs` 新增 6 项（hex 对象、data URL/旧 base64/`data` 字段、失败上下文不含正文、工具结果图片往返、无图片保持空 `provider_parts`、工具结果图片失败分类）；新增 `server/tests/image_history.rs` 8 项（Cursor 形态历史图片进入模型请求、malformed 历史图片 `failed_precondition`、缺失 root Blob 重试一次后 `failed_precondition`、当前轮缺失 Blob 重试恢复、当前轮缺失 Blob 重试后 `invalid_argument`、客户端未传 payload、历史工具结果图片进入模型请求、旧消息 `provider_parts` 升级补全且真实冲突仍拒绝）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全量通过。
+- 版本号升至 0.2.50。
+
 ## 0.2.49 — 2026-12-21
 
 - **修复（issue #45/#46/#47 在 0.3.1 上复现：取消后 pending 工具轮残留、Resume 重放旧工具阻塞新指令、追问在流内/跨流丢失）**：

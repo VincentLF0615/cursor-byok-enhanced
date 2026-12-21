@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.49**，对应插件 `0.3.2`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.50**，对应插件 `0.3.5`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -197,7 +197,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.49
+  --version          → 输出 0.2.50
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -217,7 +217,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.49`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.50`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -406,6 +406,20 @@ is_background =
 - **轻量内存库**（`store/sqlite.rs`）：`connect_lite()` 使用 `file:magpie-lite-<pid>-<seq>?mode=memory&cache=shared` + 进程级锚点连接（`Store::lite_anchor`），连接池重建连接时仍共享同一库；`lite_store_keeps_schema_and_data_when_the_pool_replaces_its_connection` 覆盖强制关闭唯一连接后的查询。
 
 **测试**：`resume_and_cancel.rs` 新增 6 项、`resume_timeout.rs` 1 项、`store::sqlite` 1 项；全量 `cargo test -p cursor-server` 通过。
+
+### 4.12 历史图片解码与提交信息直连（issue #48 / #50，0.2.50）
+
+**现象**：
+
+- issue #48：含历史截图的长会话 Fork 后，在分支里用 Magpie 模型发送纯文本追问，`compile::prepare` 反复失败 `protocol error: Cursor message is missing image`（同一 `user_message_id` 两个 Run 各重试 4 次，0 次模型调用）。
+- issue #50：经桥接在 Cursor 源码管理面板点击「AI 生成提交信息」稳定报 `[unknown] HTTP 525`，关闭桥接直连正常。
+
+**机制**：
+
+- **直连提交信息误走 Tab 服务（#50）**：提交设置为空 `model_id`（直连）时，`commit_message::forward_direct` 复用了 `tab_settings().service_url()`；默认 `TabMode::Public` 指向公共 Tab 服务 `https://tab.leokun.cn`，`WriteGitCommitMessage` 被转发到该主机并收到 Cloudflare 525（实测 `tab.leokun.cn` 的 `/` 与 `WriteGitCommitMessage` 均返回 525）。直连语义与 Tab 设置无关：修复后直接 `proxy::forward`，按代理写入的 `x-server-upstream-url` 回到原始 Cursor 主机（无头模式回退 `CursorProxy` 上游）；Tab 设置只作用于 Tab/CPP 路由。转发日志新增 `upstream_host`。
+- **历史图片形态不识别（#48）**：Cursor 客户端在 checkpoint root 消息中把 AI-SDK 图片字节序列化为 `{"type":"image","image":{"__type":"Uint8Array","hex":"..."},"mimeType":"image/..."}`；引擎 `messages::decode` 原先只接受 `image` 为 base64 字符串，`required_string(part, "image")` 对 JSON 对象返回 `None`，报 `Cursor message is missing image`。图片本体内联在 hex 中，并非 blob 缺失；引擎自己写入的 checkpoint 用 base64 字符串形态，所以自写自读正常，Fork 后分支首次以 BYOK 水合客户端原始 root 消息才触发。`decode.rs` 现兼容 `Uint8Array` hex（`__type`/裸 `hex`）、data URL、旧 base64 字符串、`data` 字段（base64/字节数组）以及 `mimeType`/`mediaType` 回退；编码端仍写 base64 字符串，保持已发布 root 前缀稳定。
+- **工具结果图片**：`decode_tool_result` 解析 `experimental_content` 中的图片到 `provider_parts`（仅含图片时保留，纯文本保持原形态）；`ToolResultContent.provider_parts` 非空时随消息持久化，`encode.rs` 将工具结果图片按 `{"type":"image","data":base64,"mimeType":...}` 写回 `experimental_content`，保证 hydrate → store → 模型请求与 checkpoint 往返不丢图。旧版持久化时被丢弃 `provider_parts` 的同一工具结果消息，导入时仅在其余字段完全一致时一次性补全，真正的消息内容冲突仍报错（`store/messages.rs`）。
+- **诊断与容错**：`hydrate_messages` 在解码/查找失败时记录 `root_message_index`（1 起）、`blob_id`、`part_index`、`image_encoding`、`lookup_result`（`client_missing` / `timeout` / `client_error` / `decode_failed`）与 `timeout_ms`；`compile/images.rs` 记录 `message_id`、`image_index`、`image_reference`（`data` / `blob_id` / `blob_id_with_data` / `missing`）、`lookup_result`（`client_missing` / `timeout` / `client_omitted` / `empty` / `found`）与 `mime_type`，不记录图片字节或正文；故障日志使用 `error` 级以保留在轻量模式。`BlobSynchronizer::get_with_retry` 仅在客户端返回缺失（`None`）时 250ms 后重试一次；`GET_TIMEOUT` 超时单列 `Error::BlobTimeout`（映射 `unavailable`）。历史 root 消息缺失或历史图片无法解码返回 `Error::Attachment` → Connect `failed_precondition`（非重试），错误文本指出 root 消息序号、Blob 与需处理的附件；当前轮 `SelectedImage` 缺 blob/缺 payload 仍为 `invalid_argument`，错误文本附 message id / image index / Blob 提示。
 
 ---
 

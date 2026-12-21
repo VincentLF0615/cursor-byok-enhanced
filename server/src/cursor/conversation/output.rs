@@ -1314,6 +1314,10 @@ pub(crate) fn finish_failed(handle: &TransportHandle, error: &Error) -> Result<(
             }
         }
         Error::Protocol(message) => plain(ConnectCode::InvalidArgument, message.clone()),
+        Error::Attachment { message, .. } => {
+            plain(ConnectCode::FailedPrecondition, message.clone())
+        }
+        Error::BlobTimeout { .. } => plain(ConnectCode::Unavailable, error.to_string()),
         Error::Decode(_) | Error::Json(_) => plain(ConnectCode::InvalidArgument, error.to_string()),
         Error::RunNotFound(_) => plain(ConnectCode::NotFound, error.to_string()),
         Error::Cancelled => plain(ConnectCode::Canceled, error.to_string()),

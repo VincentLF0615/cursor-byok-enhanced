@@ -340,3 +340,285 @@ fn system_message_rejects_non_text_content() {
         "unexpected error: {error}"
     );
 }
+
+fn decoded_parts(wire: Value) -> Vec<ContentPart> {
+    let message = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:image-test".into(),
+    )
+    .unwrap();
+    let MessageContent::Parts { parts } = message.content else {
+        panic!("expected textual parts");
+    };
+    parts
+}
+
+#[test]
+fn cursor_user_image_accepts_uint8array_hex_object() {
+    // Cursor desktop serializes AI-SDK image bytes as a JSON Uint8Array
+    // (issue #48: `image` object made the decoder report "missing image").
+    let parts = decoded_parts(json!({
+        "role": "user",
+        "id": "user-image",
+        "content": [
+            {"type":"image", "image":{"__type":"Uint8Array","hex":"010203"}, "mimeType":"image/jpeg"},
+            {"type":"text", "text":"look"},
+        ],
+    }));
+    assert_eq!(
+        parts,
+        vec![
+            ContentPart::Image {
+                mime_type: "image/jpeg".into(),
+                data: vec![1, 2, 3],
+            },
+            ContentPart::Text {
+                text: "look".into(),
+            },
+        ]
+    );
+
+    // Bare `hex` objects and uppercase hex are accepted as well.
+    let parts = decoded_parts(json!({
+        "role": "user",
+        "id": "user-image-2",
+        "content": [{"type":"image", "image":{"hex":"0A0b"}, "mediaType":"image/webp"}],
+    }));
+    assert_eq!(
+        parts,
+        vec![ContentPart::Image {
+            mime_type: "image/webp".into(),
+            data: vec![10, 11],
+        }]
+    );
+}
+
+#[test]
+fn cursor_user_image_accepts_data_url_legacy_base64_and_data_field() {
+    let parts = decoded_parts(json!({
+        "role": "user",
+        "id": "data-url",
+        "content": [{"type":"image", "image":"data:image/png;base64,AQID"}],
+    }));
+    assert_eq!(
+        parts,
+        vec![ContentPart::Image {
+            mime_type: "image/png".into(),
+            data: vec![1, 2, 3],
+        }]
+    );
+
+    let parts = decoded_parts(json!({
+        "role": "user",
+        "id": "legacy-base64",
+        "content": [{"type":"image", "image":"AQID", "mimeType":"image/gif"}],
+    }));
+    assert_eq!(
+        parts,
+        vec![ContentPart::Image {
+            mime_type: "image/gif".into(),
+            data: vec![1, 2, 3],
+        }]
+    );
+
+    let parts = decoded_parts(json!({
+        "role": "user",
+        "id": "data-field",
+        "content": [{"type":"image", "data":"AQID", "mimeType":"image/webp"}],
+    }));
+    assert_eq!(
+        parts,
+        vec![ContentPart::Image {
+            mime_type: "image/webp".into(),
+            data: vec![1, 2, 3],
+        }]
+    );
+
+    let parts = decoded_parts(json!({
+        "role": "user",
+        "id": "data-field-bytes",
+        "content": [{"type":"image", "data":{"__type":"Uint8Array","hex":"0405"}, "mimeType":"image/bmp"}],
+    }));
+    assert_eq!(
+        parts,
+        vec![ContentPart::Image {
+            mime_type: "image/bmp".into(),
+            data: vec![4, 5],
+        }]
+    );
+}
+
+#[test]
+fn cursor_user_image_failure_reports_part_and_encoding_without_payload() {
+    let wire = json!({
+        "role": "user",
+        "id": "bad-image",
+        "content": [
+            {"type":"text", "text":"secret prompt text"},
+            {"type":"image", "mimeType":"image/png"},
+        ],
+    });
+    let error = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:bad".into(),
+    )
+    .unwrap_err();
+    let crate::Error::Attachment {
+        message,
+        part_index,
+        image_encoding,
+    } = error
+    else {
+        panic!("expected Attachment error, got {error}");
+    };
+    assert_eq!(part_index, Some(2));
+    assert_eq!(image_encoding, Some("missing"));
+    assert!(message.contains("part #2"), "{message}");
+    assert!(!message.contains("secret prompt text"), "{message}");
+
+    let wire = json!({
+        "role": "user",
+        "id": "bad-hex",
+        "content": [{"type":"image", "image":{"__type":"Uint8Array","hex":"not-hex"}, "mimeType":"image/png"}],
+    });
+    let error = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:bad-hex".into(),
+    )
+    .unwrap_err();
+    let crate::Error::Attachment {
+        message,
+        image_encoding,
+        ..
+    } = error
+    else {
+        panic!("expected Attachment error, got {error}");
+    };
+    assert_eq!(image_encoding, Some("uint8array_hex"));
+    assert!(message.contains("invalid hexadecimal"), "{message}");
+}
+
+#[test]
+fn cursor_tool_result_images_round_trip_through_wire_content() {
+    let wire = json!({
+        "role": "tool",
+        "id": "call-1",
+        "content": [{
+            "type": "tool-result",
+            "toolCallId": "call-1",
+            "toolName": "Read",
+            "result": "see image",
+            "experimental_content": [
+                {"type": "text", "text": "see image"},
+                {"type": "image", "data": "AQID", "mimeType": "image/png"},
+            ],
+            "isError": false,
+        }],
+    });
+    let message = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:tool".into(),
+    )
+    .unwrap();
+    let MessageContent::ToolResult(result) = &message.content else {
+        panic!("expected tool result");
+    };
+    assert_eq!(result.content, "see image");
+    assert_eq!(
+        result.provider_parts,
+        vec![
+            ContentPart::Text {
+                text: "see image".into(),
+            },
+            ContentPart::Image {
+                mime_type: "image/png".into(),
+                data: vec![1, 2, 3],
+            },
+        ]
+    );
+
+    // provider_parts survive message persistence so the model call still sees
+    // the historical image after the store round trip.
+    let stored = serde_json::to_string(&message).unwrap();
+    let reloaded: CanonicalMessage = serde_json::from_str(&stored).unwrap();
+    assert_eq!(reloaded, message);
+
+    let projected = project_messages(std::slice::from_ref(&reloaded)).unwrap();
+    let encoded = wire_message(&projected[0], "model", None).unwrap();
+    let experimental = &encoded["content"][0]["experimental_content"];
+    assert_eq!(experimental[0], json!({"type":"text", "text":"see image"}));
+    assert_eq!(
+        experimental[1],
+        json!({"type":"image", "data":"AQID", "mimeType":"image/png"})
+    );
+
+    let decoded_again = decode(
+        serde_json::to_vec(&encoded).unwrap().as_slice(),
+        "cursor-root:tool-2".into(),
+    )
+    .unwrap();
+    let MessageContent::ToolResult(second) = &decoded_again.content else {
+        panic!("expected tool result");
+    };
+    assert_eq!(second.provider_parts, result.provider_parts);
+}
+
+#[test]
+fn cursor_tool_result_without_images_keeps_empty_provider_parts() {
+    let wire = json!({
+        "role": "tool",
+        "id": "call-2",
+        "content": [{
+            "type": "tool-result",
+            "toolCallId": "call-2",
+            "toolName": "Read",
+            "result": "plain result",
+            "experimental_content": [{"type": "text", "text": "plain result"}],
+            "isError": false,
+        }],
+    });
+    let message = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:tool-plain".into(),
+    )
+    .unwrap();
+    let MessageContent::ToolResult(result) = &message.content else {
+        panic!("expected tool result");
+    };
+    assert!(result.provider_parts.is_empty());
+    // The field is omitted from persisted JSON while empty.
+    let stored = serde_json::to_string(&message).unwrap();
+    assert!(!stored.contains("provider_parts"), "{stored}");
+}
+
+#[test]
+fn cursor_tool_result_image_failures_use_attachment_errors() {
+    let wire = json!({
+        "role": "tool",
+        "id": "call-3",
+        "content": [{
+            "type": "tool-result",
+            "toolCallId": "call-3",
+            "toolName": "Read",
+            "result": "broken",
+            "experimental_content": [
+                {"type": "image", "mimeType": "image/png"},
+            ],
+        }],
+    });
+    let error = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:tool-broken".into(),
+    )
+    .unwrap_err();
+    let crate::Error::Attachment {
+        part_index,
+        image_encoding,
+        ..
+    } = error
+    else {
+        panic!("expected Attachment error, got {error}");
+    };
+    assert_eq!(part_index, Some(1));
+    assert_eq!(image_encoding, Some("missing"));
+}

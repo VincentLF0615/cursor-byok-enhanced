@@ -263,14 +263,36 @@ fn wire_content(content: &ProjectedContent, model: &str) -> Result<Value> {
             }));
             Value::Array(parts)
         }
-        ProjectedContent::ToolResult(result) => json!([{
-            "type": "tool-result",
-            "toolCallId": result.call_id,
-            "toolName": result.name,
-            "result": result.content,
-            "experimental_content": [{"type":"text", "text":result.content}],
-            "isError": result.is_error,
-        }]),
+        ProjectedContent::ToolResult(result) => {
+            let experimental_content = if result
+                .provider_parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::Image { .. }))
+            {
+                result
+                    .provider_parts
+                    .iter()
+                    .map(|part| match part {
+                        ContentPart::Text { text } => json!({"type":"text", "text":text}),
+                        ContentPart::Image { mime_type, data } => json!({
+                            "type":"image",
+                            "data": STANDARD.encode(data),
+                            "mimeType": mime_type,
+                        }),
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![json!({"type":"text", "text":result.content})]
+            };
+            json!([{
+                "type": "tool-result",
+                "toolCallId": result.call_id,
+                "toolName": result.name,
+                "result": result.content,
+                "experimental_content": experimental_content,
+                "isError": result.is_error,
+            }])
+        }
     })
 }
 

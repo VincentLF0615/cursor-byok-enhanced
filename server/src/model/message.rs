@@ -39,7 +39,11 @@ pub struct ToolResultContent {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ToolImageReference>,
-    #[serde(skip)]
+    /// Provider-visible tool content when it carries images (for example
+    /// historical Cursor tool results with `experimental_content` images).
+    /// Persisted only when non-empty; image bytes stay inline because messages
+    /// are stored as JSON and the model call reloads history from the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_parts: Vec<ContentPart>,
 }
 

@@ -22,6 +22,11 @@ type BlobSetSender = oneshot::Sender<Result<()>>;
 
 const SET_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const GET_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// A missing Blob is retried once (after a short pause) before the caller
+/// reports the reference as unrecoverable; Cursor may still be committing the
+/// Blob locally when the first lookup lands.
+const GET_RETRY_ATTEMPTS: usize = 2;
+const GET_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct BlobSynchronizer {
@@ -182,7 +187,10 @@ impl BlobSynchronizer {
         let result = tokio::select! {
             result = receiver => result.map_err(|_| Error::Protocol("KV GET response channel closed".into()))?,
             _ = cancellation.cancelled() => Err(Error::Cancelled),
-            _ = tokio::time::sleep(GET_TIMEOUT) => Err(Error::Protocol(format!("KV GET timed out: {}", blob_id.to_base64()))),
+            _ = tokio::time::sleep(GET_TIMEOUT) => Err(Error::BlobTimeout {
+                blob_id: blob_id.to_base64(),
+                timeout_ms: GET_TIMEOUT.as_millis() as u64,
+            }),
         };
         if result.is_err() {
             self.inner.get_requests.lock().await.remove(&id);
@@ -227,6 +235,28 @@ impl BlobSynchronizer {
             }
         }
         result
+    }
+
+    /// Looks up a Blob like [`Self::get`], retrying once when the client
+    /// reports it missing. Used for checkpoint root messages and selected
+    /// images, where a transient local-sync gap should not fail the Run.
+    /// Timeouts, client errors and hash mismatches are not retried.
+    pub async fn get_with_retry(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>> {
+        for attempt in 1..=GET_RETRY_ATTEMPTS {
+            match self.get(blob_id).await? {
+                Some(data) => return Ok(Some(data)),
+                None if attempt < GET_RETRY_ATTEMPTS => {
+                    tracing::warn!(
+                        blob_id = %blob_id.to_base64(),
+                        attempt,
+                        "Cursor Blob lookup returned no data; retrying"
+                    );
+                    tokio::time::sleep(GET_RETRY_DELAY).await;
+                }
+                None => {}
+            }
+        }
+        Ok(None)
     }
 
     pub async fn cache_received(&self, blob_id: &BlobId, data: &[u8]) -> Result<()> {

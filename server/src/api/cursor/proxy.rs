@@ -109,6 +109,10 @@ async fn forward_request(
     remove_hop_by_hop_headers(&mut headers);
 
     let client = proxy.client().await?;
+    let upstream_host = reqwest::Url::parse(&url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_default();
     let upstream = client
         .request(parts.method.clone(), url)
         .headers(headers)
@@ -122,6 +126,7 @@ async fn forward_request(
             tracing::error!(
                 method = %parts.method,
                 path,
+                upstream_host = %upstream_host,
                 elapsed_ms = started.elapsed().as_millis(),
                 %error,
                 "Cursor upstream request failed"
@@ -140,6 +145,7 @@ async fn forward_request(
     tracing::info!(
         method = %parts.method,
         path,
+        upstream_host = %upstream_host,
         %status,
         elapsed_ms = started.elapsed().as_millis(),
         "forwarded Cursor backend request"

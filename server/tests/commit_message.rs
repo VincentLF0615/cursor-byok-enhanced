@@ -4,11 +4,13 @@ mod fake_provider;
 #[path = "support/fixtures.rs"]
 mod fixtures;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
+    routing::post,
+    Router,
 };
 use cursor_server::{
     api::cursor,
@@ -20,13 +22,24 @@ use cursor_server::{
     model::{ContentPart, ModelConfigInput, ModelType, ProjectedContent, OPENAI_CHAT_ENDPOINT},
     network::NetworkClients,
     provider::{FinishReason, ModelEvent},
-    store::{CommitPromptLocale, CommitSettings, DEFAULT_COMMIT_PROMPT_ZH_CN},
+    store::{
+        CommitPromptLocale, CommitSettings, TabMode, TabSettings, DEFAULT_COMMIT_PROMPT_ZH_CN,
+    },
 };
+use prost::Message;
 use tower::ServiceExt;
 
 async fn commit_router(
     store: cursor_server::store::Store,
     provider: fake_provider::FakeProvider,
+) -> axum::Router {
+    commit_router_with_upstream(store, provider, None).await
+}
+
+async fn commit_router_with_upstream(
+    store: cursor_server::store::Store,
+    provider: fake_provider::FakeProvider,
+    upstream: Option<String>,
 ) -> axum::Router {
     let assets = PromptAssets::load(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -36,7 +49,42 @@ async fn commit_router(
     .unwrap();
     let clients = NetworkClients::new(store.clone());
     let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
-    cursor::router(registry, clients).unwrap()
+    cursor::router_with_upstream(registry, clients, upstream).unwrap()
+}
+
+/// Stands in for the Cursor backend that receives a direct commit-message
+/// forward and returns a valid Connect response.
+async fn fake_commit_upstream() -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    let payload = ai::WriteGitCommitMessageResponse {
+        commit_message: "feat: upstream generated".into(),
+    }
+    .encode_to_vec();
+    let app = Router::new().route(
+        "/aiserver.v1.AiService/WriteGitCommitMessage",
+        post(move |request: Request<Body>| {
+            let recorder = recorder.clone();
+            let payload = payload.clone();
+            async move {
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push(request.uri().path().to_owned());
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/proto")
+                    .body(Body::from(payload))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{address}"), seen)
 }
 
 fn model_input(model_id: &str) -> ModelConfigInput {
@@ -248,4 +296,34 @@ async fn unconfigured_model_is_rejected() {
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let text = std::str::from_utf8(&body).unwrap();
     assert!(text.contains("missing-hash"));
+}
+
+#[tokio::test]
+async fn direct_commit_message_forwards_to_cursor_upstream_not_tab_service() {
+    let (_directory, store) = fixtures::temp_store().await;
+    // Empty commit model_id = direct forward. Tab settings deliberately point
+    // at an unreachable custom address: commit forwarding must ignore them
+    // (issue #50: the public Tab service answered WriteGitCommitMessage with
+    // HTTP 525).
+    store
+        .set_tab_settings(TabSettings {
+            mode: TabMode::Custom,
+            address: "http://127.0.0.1:1".into(),
+        })
+        .await
+        .unwrap();
+    let provider = fake_provider::FakeProvider::default();
+    let (upstream, seen) = fake_commit_upstream().await;
+    let router = commit_router_with_upstream(store, provider, Some(upstream)).await;
+
+    let response = post_commit_message(router, diff_request("diff --git a/x.rs")).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let decoded: ai::WriteGitCommitMessageResponse = prost::Message::decode(&body[..]).unwrap();
+    assert_eq!(decoded.commit_message, "feat: upstream generated");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        ["/aiserver.v1.AiService/WriteGitCommitMessage"]
+    );
 }

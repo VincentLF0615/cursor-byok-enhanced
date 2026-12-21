@@ -30,6 +30,11 @@ impl From<crate::Error> for RunFailure {
         use crate::Error;
         match error {
             Error::Protocol(message) | Error::Config(message) => Self::Protocol(message),
+            Error::Attachment { message, .. } => Self::Protocol(message),
+            Error::BlobTimeout {
+                blob_id,
+                timeout_ms,
+            } => Self::Protocol(format!("KV GET timed out after {timeout_ms}ms: {blob_id}")),
             Error::Provider(message) => Self::Provider(message),
             Error::Store(message) => Self::Store(message),
             Error::Cancelled => Self::Client("run was cancelled".into()),

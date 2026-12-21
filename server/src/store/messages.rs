@@ -2,7 +2,7 @@
 use sqlx::{Row, Sqlite, Transaction};
 
 use crate::{
-    model::{CanonicalMessage, ConversationId},
+    model::{CanonicalMessage, ConversationId, MessageContent},
     Error, Result,
 };
 
@@ -63,6 +63,22 @@ impl Store {
         .await?;
         match existing {
             Some(existing) if existing == payload => Ok(()),
+            Some(existing) if only_tool_provider_parts_changed(&existing, message) => {
+                // Upgrade path: before 0.2.50 historical tool-result images
+                // were dropped on decode, so an existing row has no
+                // provider_parts. Enrich it once so later decodes compare
+                // equal and checkpoint prefixes stay incremental.
+                sqlx::query(
+                    "UPDATE messages SET payload_json = ?
+                     WHERE conversation_id = ? AND message_id = ?",
+                )
+                .bind(&payload)
+                .bind(conversation_id.as_str())
+                .bind(&message.message_id)
+                .execute(&mut **tx)
+                .await?;
+                Ok(())
+            }
             Some(_) => Err(Error::Store(format!(
                 "message id or runtime event reused with different content: {}",
                 message.message_id
@@ -101,6 +117,25 @@ impl Store {
             .map(|row| serde_json::from_str(row.get::<&str, _>(0)).map_err(Into::into))
             .collect()
     }
+}
+
+fn only_tool_provider_parts_changed(existing_payload: &str, incoming: &CanonicalMessage) -> bool {
+    let Ok(mut existing) = serde_json::from_str::<CanonicalMessage>(existing_payload) else {
+        return false;
+    };
+    if existing.message_id != incoming.message_id {
+        return false;
+    }
+    let (MessageContent::ToolResult(existing_result), MessageContent::ToolResult(incoming_result)) =
+        (&mut existing.content, &incoming.content)
+    else {
+        return false;
+    };
+    if !existing_result.provider_parts.is_empty() || incoming_result.provider_parts.is_empty() {
+        return false;
+    }
+    existing_result.provider_parts = incoming_result.provider_parts.clone();
+    existing == *incoming
 }
 
 fn role_name(role: &crate::model::Role) -> &'static str {

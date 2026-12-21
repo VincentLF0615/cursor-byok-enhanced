@@ -50,21 +50,17 @@ pub async fn write_git_commit_message(
 ) -> Result<Response<Body>> {
     let settings = registry.store().commit_settings().await?;
     if settings.is_direct() {
-        return forward_direct(&registry, upstream, request).await;
+        return forward_direct(upstream, request).await;
     }
     generate_local(&registry, request, settings).await
 }
 
-async fn forward_direct(
-    registry: &TransportRegistry,
-    upstream: CursorProxy,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    let settings = registry.store().tab_settings().await?;
-    match settings.service_url() {
-        Some(service_url) => proxy::forward_to_service(&upstream, request, service_url).await,
-        None => proxy::forward(Extension(upstream), request).await,
-    }
+/// Empty commit `model_id` keeps Cursor's original behaviour: the RPC is
+/// forwarded unchanged to the Cursor upstream that originated it. Tab settings
+/// only govern Tab/CPP endpoints and must never redirect commit messages (the
+/// public Tab service returned 525 for `WriteGitCommitMessage`).
+async fn forward_direct(upstream: CursorProxy, request: Request<Body>) -> Result<Response<Body>> {
+    proxy::forward(Extension(upstream), request).await
 }
 
 async fn generate_local(

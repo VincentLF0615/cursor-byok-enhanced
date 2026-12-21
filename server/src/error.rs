@@ -13,6 +13,19 @@ pub enum Error {
     Config(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// Unrecoverable historical attachment (root message image/Blob) that the
+    /// client's checkpoint references but cannot supply or decode. Mapped to
+    /// Connect `failed_precondition` so the client does not retry the same
+    /// deterministic failure.
+    #[error("historical attachment error: {message}")]
+    Attachment {
+        message: String,
+        part_index: Option<usize>,
+        image_encoding: Option<&'static str>,
+    },
+    /// A Blob GET to the client exceeded `BlobSynchronizer::GET_TIMEOUT`.
+    #[error("KV GET timed out after {timeout_ms}ms: {blob_id}")]
+    BlobTimeout { blob_id: String, timeout_ms: u64 },
     #[error("provider error: {0}")]
     Provider(String),
     #[error("store error: {0}")]
@@ -44,11 +57,13 @@ pub enum Error {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match self {
-            Self::Config(_) | Self::Protocol(_) | Self::Decode(_) | Self::Json(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::Config(_)
+            | Self::Protocol(_)
+            | Self::Attachment { .. }
+            | Self::Decode(_)
+            | Self::Json(_) => StatusCode::BAD_REQUEST,
             Self::RunNotFound(_) => StatusCode::NOT_FOUND,
-            Self::Provider(_) | Self::Http(_) => StatusCode::BAD_GATEWAY,
+            Self::Provider(_) | Self::Http(_) | Self::BlobTimeout { .. } => StatusCode::BAD_GATEWAY,
             Self::Cancelled => StatusCode::CONFLICT,
             Self::Store(_)
             | Self::Database(_)

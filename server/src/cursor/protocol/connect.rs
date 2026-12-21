@@ -17,6 +17,7 @@ pub enum ConnectCode {
     Canceled,
     InvalidArgument,
     NotFound,
+    FailedPrecondition,
     Unavailable,
     Internal,
 }
@@ -27,6 +28,7 @@ impl ConnectCode {
             Self::Canceled => "canceled",
             Self::InvalidArgument => "invalid_argument",
             Self::NotFound => "not_found",
+            Self::FailedPrecondition => "failed_precondition",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
