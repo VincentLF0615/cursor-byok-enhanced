@@ -166,23 +166,42 @@ impl ConversationRuntime {
                         break;
                     }
                     TransportCommand::ForwardAction { action, origin } => {
+                        let origin_request_id = origin.request_id().to_owned();
                         match handle_conversation_action(
                             &registry,
                             &handle,
                             current.as_ref(),
                             *action,
                             Some(&origin),
-                            false,
+                            true,
                         )
                         .await
                         {
                             ConversationActionOutcome::Handled => {}
-                            ConversationActionOutcome::Start(_) => {
-                                tracing::warn!(
+                            ConversationActionOutcome::Start(request) => {
+                                tracing::info!(
                                     request_id = handle.request_id(),
-                                    origin_request_id = origin.request_id(),
-                                    "forwarded conversation action would start a new generation; ignored"
+                                    origin_request_id = %origin_request_id,
+                                    "starting new generation for forwarded conversation action"
                                 );
+                                waiting_for_action = false;
+                                if draining {
+                                    handle.reopen();
+                                    draining = false;
+                                    pending_finish = None;
+                                }
+                                start_generation(
+                                    &registry,
+                                    &handle,
+                                    &dependencies,
+                                    &blob_sync,
+                                    &context_sync,
+                                    &tool_runtime_factory,
+                                    &mut current,
+                                    &mut next_generation,
+                                    *request,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -328,6 +347,65 @@ impl ConversationRuntime {
                                 request,
                             )
                             .await;
+                        }
+                        // A runtime message delivered while the previous run was
+                        // closing (finalizing) is parked in the registry's
+                        // pending queue. Nothing else would start a generation
+                        // for it when the client is waiting for the reply, so
+                        // start one here; `take_pending` folds the queued
+                        // messages into its initial messages.
+                        if waiting_for_action && !draining {
+                            let conversation = handle
+                                .conversation_id()
+                                .map(ConversationId::new)
+                                .or_else(|| {
+                                    current.as_ref().and_then(|generation| {
+                                        generation
+                                            .request
+                                            .conversation_id
+                                            .as_deref()
+                                            .map(ConversationId::new)
+                                    })
+                                });
+                            if let Some(conversation) = conversation {
+                                if registry.has_pending(&conversation).await {
+                                    if let Some(generation) = current.as_ref() {
+                                        let mode = generation
+                                            .request
+                                            .conversation_state
+                                            .as_ref()
+                                            .and_then(|state| state.mode);
+                                        let mut request = generation.request.clone();
+                                        request.action = None;
+                                        request.conversation_state =
+                                            Some(pb::ConversationStateStructure {
+                                                mode,
+                                                ..Default::default()
+                                            });
+                                        request.pre_fetched_blobs.clear();
+                                        request.conversation_id =
+                                            Some(conversation.as_str().to_owned());
+                                        waiting_for_action = false;
+                                        tracing::info!(
+                                            request_id = handle.request_id(),
+                                            conversation_id = %conversation,
+                                            "starting next generation for queued runtime messages"
+                                        );
+                                        start_generation(
+                                            &registry,
+                                            &handle,
+                                            &dependencies,
+                                            &blob_sync,
+                                            &context_sync,
+                                            &tool_runtime_factory,
+                                            &mut current,
+                                            &mut next_generation,
+                                            request,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
                         }
                     }
                     TransportCommand::Append { seqno, message } => {
@@ -692,16 +770,6 @@ enum ConversationActionOutcome {
     Start(Box<pb::AgentRunRequest>),
 }
 
-fn generation_running(current: Option<&RunGeneration>) -> bool {
-    current.is_some_and(|generation| {
-        generation
-            .run
-            .lock()
-            .as_ref()
-            .is_some_and(|run| run.phase() == RunPhase::Running)
-    })
-}
-
 async fn action_conversation(
     registry: &ConversationRegistry,
     handle: &TransportHandle,
@@ -839,6 +907,32 @@ fn replay_conversation_action_request(
     Box::new(request)
 }
 
+/// Builds the follow-up RunRequest for an action that could not be delivered
+/// to a live generation: replay the current generation's request, or fall
+/// back to the sanitized copy of the conversation's last prepared request.
+async fn start_request_for_action(
+    registry: &ConversationRegistry,
+    current: Option<&RunGeneration>,
+    conversation: Option<&ConversationId>,
+    conversation_action: pb::ConversationAction,
+) -> Option<Box<pb::AgentRunRequest>> {
+    if let Some(previous) = current {
+        return Some(replay_conversation_action_request(
+            previous,
+            conversation_action,
+        ));
+    }
+    let conversation = conversation?;
+    let mut request = registry.conversation_request(conversation).await?;
+    if request.conversation_id.is_none() {
+        request.conversation_id = Some(conversation.as_str().to_owned());
+    }
+    request.action = Some(conversation_action);
+    request.conversation_state = None;
+    request.pre_fetched_blobs.clear();
+    Some(Box::new(request))
+}
+
 async fn handle_conversation_action(
     registry: &ConversationRegistry,
     handle: &TransportHandle,
@@ -885,6 +979,10 @@ async fn handle_conversation_action(
                 .as_ref()
                 .map(|message| message.message_id.as_str())
                 .unwrap_or("");
+            let interrupted_resolutions = action
+                .interrupted_pending_tool_call_resolutions
+                .as_ref()
+                .map_or(0, |resolutions| resolutions.resolutions.len());
             if forward_if_owner_elsewhere(
                 registry,
                 handle,
@@ -896,16 +994,20 @@ async fn handle_conversation_action(
             {
                 return ConversationActionOutcome::Handled;
             }
-            let delivered = generation_running(current)
-                && current.is_some_and(|generation| {
-                    generation
-                        .runtime_actions
-                        .send(compile::RuntimeAction::UserMessage {
-                            action: action.clone(),
-                            origin: origin.cloned(),
-                        })
-                        .is_ok()
-                });
+            // The runtime action channel stays alive as long as the
+            // generation's output loop exists: during prepare it buffers the
+            // message, while running it breaks into the cycle, and while
+            // finalizing `deliver` parks it in the pending queue (the
+            // turn-end handler then starts the next generation for it).
+            let delivered = current.is_some_and(|generation| {
+                generation
+                    .runtime_actions
+                    .send(compile::RuntimeAction::UserMessage {
+                        action: action.clone(),
+                        origin: origin.cloned(),
+                    })
+                    .is_ok()
+            });
             if delivered {
                 tracing::info!(
                     request_id = handle.request_id(),
@@ -915,25 +1017,32 @@ async fn handle_conversation_action(
                         .map(ConversationId::as_str)
                         .unwrap_or(""),
                     user_message_id,
+                    interrupted_resolutions,
                     "delivering user message to active run"
                 );
                 return ConversationActionOutcome::Handled;
             }
             if allow_start {
-                if let Some(previous) = current {
+                if let Some(request) = start_request_for_action(
+                    registry,
+                    current,
+                    conversation.as_ref(),
+                    conversation_action.clone(),
+                )
+                .await
+                {
                     tracing::info!(
                         request_id = handle.request_id(),
+                        origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or(""),
                         conversation_id = conversation
                             .as_ref()
                             .map(ConversationId::as_str)
                             .unwrap_or(""),
                         user_message_id,
+                        interrupted_resolutions,
                         "starting new generation for queued user message"
                     );
-                    return ConversationActionOutcome::Start(replay_conversation_action_request(
-                        previous,
-                        conversation_action,
-                    ));
+                    return ConversationActionOutcome::Start(request);
                 }
             }
             tracing::warn!(
@@ -945,7 +1054,7 @@ async fn handle_conversation_action(
                     .unwrap_or(""),
                 user_message_id,
                 allow_start,
-                "user message action dropped: no active run can consume it"
+                "user message action dropped: no active run or conversation template can consume it"
             );
             ConversationActionOutcome::Handled
         }
@@ -966,25 +1075,38 @@ async fn handle_conversation_action(
             {
                 return ConversationActionOutcome::Handled;
             }
-            let delivered = generation_running(current)
-                && current.is_some_and(|generation| {
-                    generation
-                        .runtime_actions
-                        .send(compile::RuntimeAction::BackgroundCompletion {
-                            action: action.clone(),
-                            origin: origin.cloned(),
-                        })
-                        .is_ok()
-                });
+            let delivered = current.is_some_and(|generation| {
+                generation
+                    .runtime_actions
+                    .send(compile::RuntimeAction::BackgroundCompletion {
+                        action: action.clone(),
+                        origin: origin.cloned(),
+                    })
+                    .is_ok()
+            });
             if delivered {
                 return ConversationActionOutcome::Handled;
             }
             if allow_start {
-                if let Some(previous) = current {
-                    return ConversationActionOutcome::Start(replay_conversation_action_request(
-                        previous,
-                        conversation_action,
-                    ));
+                if let Some(request) = start_request_for_action(
+                    registry,
+                    current,
+                    conversation.as_ref(),
+                    conversation_action.clone(),
+                )
+                .await
+                {
+                    tracing::info!(
+                        request_id = handle.request_id(),
+                        origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or(""),
+                        conversation_id = conversation
+                            .as_ref()
+                            .map(ConversationId::as_str)
+                            .unwrap_or(""),
+                        completions = action.completions.len(),
+                        "starting new generation for background completion"
+                    );
+                    return ConversationActionOutcome::Start(request);
                 }
             }
             tracing::warn!(
@@ -994,7 +1116,7 @@ async fn handle_conversation_action(
                     .as_ref()
                     .map(ConversationId::as_str)
                     .unwrap_or(""),
-                "background completion action dropped: no active run can consume it"
+                "background completion action dropped: no active run or conversation template can consume it"
             );
             ConversationActionOutcome::Handled
         }
@@ -1030,39 +1152,84 @@ async fn handle_conversation_action(
             {
                 return ConversationActionOutcome::Handled;
             }
-            if generation_running(current) {
-                if action.expected_run_id != handle.request_id() {
-                    let retargetable = conversation.as_ref().is_some_and(|conversation| {
-                        expected_conversation.as_ref() == Some(conversation)
-                    });
-                    if retargetable {
-                        tracing::info!(
-                            request_id = handle.request_id(),
-                            origin_request_id = origin
-                                .map(|origin| origin.request_id())
-                                .unwrap_or(""),
-                            conversation_id = conversation
-                                .as_ref()
-                                .map(ConversationId::as_str)
-                                .unwrap_or(""),
-                            injection_id = %action.injection_id,
-                            from_expected_run_id = %action.expected_run_id,
-                            to_active_run_id = handle.request_id(),
-                            "retargeting context injection to active conversation run"
-                        );
-                        action.expected_run_id = handle.request_id().to_owned();
-                    }
-                }
-                let delivered = current.is_some_and(|generation| {
-                    generation
-                        .runtime_actions
-                        .send(compile::RuntimeAction::Inject {
-                            action: action.clone(),
-                            origin: origin.cloned(),
-                        })
-                        .is_ok()
+            if action.expected_run_id != handle.request_id() {
+                let retargetable = conversation.as_ref().is_some_and(|conversation| {
+                    expected_conversation.as_ref() == Some(conversation)
                 });
-                if delivered {
+                if retargetable {
+                    tracing::info!(
+                        request_id = handle.request_id(),
+                        origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or(""),
+                        conversation_id = conversation
+                            .as_ref()
+                            .map(ConversationId::as_str)
+                            .unwrap_or(""),
+                        injection_id = %action.injection_id,
+                        from_expected_run_id = %action.expected_run_id,
+                        to_active_run_id = handle.request_id(),
+                        "retargeting context injection to active conversation run"
+                    );
+                    action.expected_run_id = handle.request_id().to_owned();
+                } else {
+                    let reason = if current.is_none() {
+                        match conversation.as_ref() {
+                            Some(conversation_id) => format!(
+                                "InjectContextAction has no active run for conversation {conversation_id}"
+                            ),
+                            None => "InjectContextAction arrived without an active Run".into(),
+                        }
+                    } else {
+                        format!(
+                            "InjectContextAction expected run {}, active run is {}",
+                            action.expected_run_id,
+                            handle.request_id()
+                        )
+                    };
+                    emit_injection_rejected(handle, origin, &injection_id, reason);
+                    return ConversationActionOutcome::Handled;
+                }
+            }
+            let delivered = current.is_some_and(|generation| {
+                generation
+                    .runtime_actions
+                    .send(compile::RuntimeAction::Inject {
+                        action: action.clone(),
+                        origin: origin.cloned(),
+                    })
+                    .is_ok()
+            });
+            if delivered {
+                tracing::info!(
+                    request_id = handle.request_id(),
+                    origin_request_id = origin
+                        .map(|origin| origin.request_id())
+                        .unwrap_or(""),
+                    conversation_id = conversation
+                        .as_ref()
+                        .map(ConversationId::as_str)
+                        .unwrap_or(""),
+                    injection_id = %action.injection_id,
+                    expected_run_id = %action.expected_run_id,
+                    "delivering context injection to active run"
+                );
+                return ConversationActionOutcome::Handled;
+            }
+            // The active run is gone or closing. A queued follow-up carrying
+            // a user message becomes a new turn instead of being rejected.
+            let has_user_context = matches!(
+                action.payload.as_ref(),
+                Some(pb::inject_context_action::Payload::UserContext(context))
+                    if context.user_message.is_some()
+            );
+            if allow_start && has_user_context {
+                if let Some(request) = start_request_for_action(
+                    registry,
+                    current,
+                    conversation.as_ref(),
+                    conversation_action.clone(),
+                )
+                .await
+                {
                     tracing::info!(
                         request_id = handle.request_id(),
                         origin_request_id = origin
@@ -1073,18 +1240,10 @@ async fn handle_conversation_action(
                             .map(ConversationId::as_str)
                             .unwrap_or(""),
                         injection_id = %action.injection_id,
-                        expected_run_id = %action.expected_run_id,
-                        "delivering context injection to active run"
+                        "starting new generation for queued context injection"
                     );
-                    return ConversationActionOutcome::Handled;
+                    return ConversationActionOutcome::Start(request);
                 }
-                emit_injection_rejected(
-                    handle,
-                    origin,
-                    &injection_id,
-                    "InjectContextAction arrived but the active run is closing".into(),
-                );
-                return ConversationActionOutcome::Handled;
             }
             let reason = match conversation.as_ref() {
                 Some(conversation_id) => format!(
@@ -1095,8 +1254,11 @@ async fn handle_conversation_action(
             emit_injection_rejected(handle, origin, &injection_id, reason);
             ConversationActionOutcome::Handled
         }
-        pb::conversation_action::Action::CancelAction(_) => {
+        pb::conversation_action::Action::CancelAction(action) => {
             let origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or("");
+            let resolutions = compile::interrupted_tool_results(
+                action.interrupted_pending_tool_call_resolutions.as_ref(),
+            );
             tracing::info!(
                 request_id = handle.request_id(),
                 origin_request_id,
@@ -1105,6 +1267,12 @@ async fn handle_conversation_action(
                     .map(ConversationId::as_str)
                     .unwrap_or(""),
                 conversation_source,
+                interrupted_resolutions = resolutions.len(),
+                resolution_tool_call_ids = resolutions
+                    .iter()
+                    .map(|resolution| resolution.call_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
                 "cancel action received"
             );
             if forward_if_owner_elsewhere(
@@ -1135,7 +1303,27 @@ async fn handle_conversation_action(
                     "cancelling active run on cancel action"
                 );
                 if let Some(run) = run {
-                    run.cancel();
+                    if resolutions.is_empty() {
+                        run.cancel();
+                    } else {
+                        run.cancel_with_resolutions(resolutions);
+                    }
+                } else {
+                    // The generation is still preparing its Run: no RunHandle
+                    // exists yet, so cancel the prepare task itself and let
+                    // the transport finish as cancelled.
+                    tracing::info!(
+                        request_id = handle.request_id(),
+                        origin_request_id,
+                        "cancelling generation that is still preparing"
+                    );
+                    generation.superseded.cancel();
+                    let _ = handle
+                        .command(TransportCommand::RunFinished {
+                            generation: generation.id,
+                            finish: RunFinish::Transport(TransportFinish::Cancelled),
+                        })
+                        .await;
                 }
                 let aborted = generation.tool_runtime.drain_running().await;
                 if !aborted.is_empty() {
@@ -1462,6 +1650,22 @@ fn spawn_run_request(
                 .remember_request_conversation(run_id, &prepared.conversation_id)
                 .await;
         }
+        registry
+            .remember_request_conversation(prepared.run_id.as_str(), &prepared.conversation_id)
+            .await;
+        {
+            let mut template = request.clone();
+            template.action = None;
+            template.conversation_state = None;
+            template.pre_fetched_blobs.clear();
+            template.run_id = None;
+            if template.conversation_id.is_none() {
+                template.conversation_id = Some(prepared.conversation_id.as_str().to_owned());
+            }
+            registry
+                .remember_conversation_request(&prepared.conversation_id, template)
+                .await;
+        }
         if handle.conversation_id().is_none() {
             if let Err(error) = handle.set_conversation_id(prepared.conversation_id.as_str()) {
                 tracing::warn!(
@@ -1502,6 +1706,7 @@ fn spawn_run_request(
                         target_run_id: None,
                         messages: prepared.initial_messages.clone(),
                         delivery: MessageDelivery::InsertMessages,
+                        interrupted: Vec::new(),
                     },
                 )
                 .await;

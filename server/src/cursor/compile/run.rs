@@ -1,5 +1,5 @@
 //! Compiles an AgentRunRequest into a PreparedRun.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use uuid::Uuid;
 
@@ -14,15 +14,17 @@ use crate::{
         tools::runtime::{ExecContext, SubagentModel},
     },
     model::{
-        CanonicalMessage, ContentPart, ConversationId, MessageContent, ModelLatency, ModelSpec,
-        Origin, PreparedRun, PromptSpec, Role, RunAction, RunId, RunKind,
+        CanonicalMessage, CheckpointId, ContentPart, ConversationId, MessageContent, ModelLatency,
+        ModelSpec, Origin, PreparedRun, PromptSpec, RecoveredToolRound, Role, RunAction, RunId,
+        RunKind, ToolCallContent, ToolResultContent,
     },
     store::{BlobId, Store},
     Error, Result,
 };
 
 use super::{
-    action_type_name, break_messages, context, insert_messages, model, runtime_action_name,
+    action_type_name, break_messages, context, insert_messages, interrupted_tool_results, model,
+    runtime_action_name, INTERRUPTED_TOOL_RESULT,
 };
 
 struct ActionProjection {
@@ -274,7 +276,7 @@ pub(crate) async fn prepare(
         }
         Some(_) | None => store.ensure_conversation(&conversation_id).await?,
     };
-    let base_checkpoint_id = match input_id.as_deref() {
+    let mut base_checkpoint_id = match input_id.as_deref() {
         Some(input_id) => {
             store
                 .anchor_input(&conversation_id, input_id, proposed_base_checkpoint_id)
@@ -415,6 +417,138 @@ pub(crate) async fn prepare(
             }
         }
     };
+    // ---- Pending tool round guard -----------------------------------------
+    // The client's conversation_state may still carry a pending assistant from
+    // a cancelled run. A tool call the engine already dispatched must never be
+    // re-dispatched; it is settled from the store / client resolutions instead
+    // (resume guard), and a new turn records it as interrupted rather than
+    // dropping it from history.
+    let pending = if compacting {
+        None
+    } else {
+        decode_pending_round(request, !starts_turn)?
+    };
+    let mut pending_messages: Vec<CanonicalMessage> = Vec::new();
+    let mut resume_pending_round: Option<RecoveredToolRound> = None;
+    let mut resolved_base_override: Option<CheckpointId> = None;
+    if let Some(pending) = pending {
+        let call_ids: Vec<String> = pending
+            .round
+            .calls
+            .iter()
+            .map(|call| call.call_id.clone())
+            .collect();
+        let records = store
+            .pending_call_records(&conversation_id, &call_ids)
+            .await?;
+        let mut results: HashMap<String, (String, bool)> = HashMap::new();
+        for resolution in interrupted_tool_results(action_interrupted_resolutions(request)) {
+            results.insert(
+                resolution.call_id,
+                (resolution.content, resolution.is_error),
+            );
+        }
+        for record in &records {
+            if record.completed {
+                let (content, is_error) = match &record.result_content {
+                    Some(content) => (content.clone(), record.result_is_error),
+                    None => (INTERRUPTED_TOOL_RESULT.to_string(), true),
+                };
+                results
+                    .entry(record.call_id.clone())
+                    .or_insert((content, is_error));
+            }
+        }
+        if starts_turn {
+            // The engine head the client's state resolves to may already
+            // contain the settled results (the client's state was empty or
+            // matches a newer checkpoint). Never duplicate them in history.
+            let base_messages_now = store.load_checkpoint_messages(base_checkpoint_id).await?;
+            let already_settled = pending.round.calls.iter().any(|call| {
+                base_messages_now.iter().any(|message| {
+                    matches!(
+                        &message.content,
+                        MessageContent::ToolResult(result) if result.call_id == call.call_id
+                    )
+                })
+            });
+            if already_settled {
+                tracing::info!(
+                    conversation_id = %conversation_id,
+                    request_id,
+                    pending_tool_calls = call_ids.len(),
+                    tool_call_ids = call_ids.join(","),
+                    "pending tool calls from conversation state are already settled in the base checkpoint"
+                );
+            } else {
+                pending_messages =
+                    pending_round_messages(&pending, &results, INTERRUPTED_TOOL_RESULT);
+                tracing::info!(
+                    conversation_id = %conversation_id,
+                    request_id,
+                    pending_tool_calls = call_ids.len(),
+                    tool_call_ids = call_ids.join(","),
+                    resolved = results.len(),
+                    stored_records = records.len(),
+                    "settling pending tool calls from conversation state as interrupted for new turn"
+                );
+            }
+        } else {
+            // Read-only calls are idempotent: a checkpoint recovery may replay
+            // them (the client answers them again, guarded by the resume
+            // watchdog). Any side-effecting call blocks the whole replay: the
+            // client may already have executed it before the run was
+            // interrupted, so it is settled from the store / client
+            // resolutions instead of being dispatched a second time.
+            let replay_safe = pending
+                .round
+                .calls
+                .iter()
+                .all(|call| replay_safe_tool(&call.name));
+            if replay_safe {
+                tracing::info!(
+                    conversation_id = %conversation_id,
+                    request_id,
+                    calls = call_ids.len(),
+                    tool_call_ids = call_ids.join(","),
+                    "replaying pending tool round from conversation state"
+                );
+                resume_pending_round = Some(pending.round.clone());
+            } else {
+                let blocked = pending
+                    .round
+                    .calls
+                    .iter()
+                    .filter(|call| !replay_safe_tool(&call.name))
+                    .map(|call| call.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if let Some(head) = settled_store_head(store, &records, &call_ids).await? {
+                    resolved_base_override = Some(head);
+                } else {
+                    pending_messages =
+                        pending_round_messages(&pending, &results, INTERRUPTED_TOOL_RESULT);
+                }
+                tracing::info!(
+                    conversation_id = %conversation_id,
+                    request_id,
+                    calls = call_ids.len(),
+                    tool_call_ids = call_ids.join(","),
+                    stored_records = records.len(),
+                    unsafe_tools = blocked.as_str(),
+                    using_store_head = resolved_base_override.is_some(),
+                    "skipping replay of pending tool round; settling as interrupted"
+                );
+            }
+        }
+    }
+    if let Some(head) = resolved_base_override {
+        base_checkpoint_id = head;
+    }
+    if !pending_messages.is_empty() {
+        pending_messages.extend(initial_messages);
+        initial_messages = pending_messages;
+    }
     let (base_checkpoint_id, reused) = store
         .match_checkpoint_prefix(&conversation_id, base_checkpoint_id, &initial_messages)
         .await?;
@@ -424,22 +558,9 @@ pub(crate) async fn prepare(
     } else if starts_turn {
         RunAction::Start
     } else {
-        let pending_tool_round = match request
-            .conversation_state
-            .as_ref()
-            .map(|state| state.pending_tool_calls.as_slice())
-            .unwrap_or_default()
-        {
-            [] => None,
-            [pending] => Some(messages::decode_pending(pending)?),
-            pending => {
-                return Err(Error::Protocol(format!(
-                    "Cursor resume contains {} pending assistant messages",
-                    pending.len()
-                )))
-            }
-        };
-        RunAction::Resume { pending_tool_round }
+        RunAction::Resume {
+            pending_tool_round: resume_pending_round,
+        }
     };
     let action_name = request
         .action
@@ -467,13 +588,13 @@ pub(crate) async fn prepare(
         ),
         "classified Cursor RunRequest action"
     );
-    if pending_tool_calls > 0 && !matches!(&run_action, RunAction::Resume { .. }) {
+    if pending_tool_calls > 0 && compacting {
         tracing::info!(
             conversation_id = %conversation_id,
             request_id,
             action = action_name,
             pending_tool_calls,
-            "ignoring pending tool calls from conversation state for non-resume action"
+            "ignoring pending tool calls from conversation state while compacting"
         );
     }
     let exec = exec_context(
@@ -514,6 +635,164 @@ pub(crate) async fn prepare(
             request_context,
         },
     ))
+}
+
+/// Decoded pending assistant round plus the raw JSON it came from (used for
+/// deterministic message ids of settled results).
+struct PendingRound {
+    raw: String,
+    round: RecoveredToolRound,
+}
+
+/// Decodes `conversation_state.pending_tool_calls` into a tool round.
+/// `strict` keeps the resume contract (malformed / multiple pending assistants
+/// are a protocol error); a new turn only logs and ignores them.
+fn decode_pending_round(
+    request: &pb::AgentRunRequest,
+    strict: bool,
+) -> Result<Option<PendingRound>> {
+    let pending = request
+        .conversation_state
+        .as_ref()
+        .map(|state| state.pending_tool_calls.as_slice())
+        .unwrap_or_default();
+    match pending {
+        [] => Ok(None),
+        [raw] => match messages::decode_pending(raw) {
+            Ok(round) => Ok(Some(PendingRound {
+                raw: raw.clone(),
+                round,
+            })),
+            Err(error) if strict => Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cannot decode pending tool call from conversation state; ignoring it for this action"
+                );
+                Ok(None)
+            }
+        },
+        many => {
+            if strict {
+                Err(Error::Protocol(format!(
+                    "Cursor resume contains {} pending assistant messages",
+                    many.len()
+                )))
+            } else {
+                tracing::warn!(
+                    pending_assistant_messages = many.len(),
+                    "ignoring multiple pending assistant messages from conversation state for this action"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn action_interrupted_resolutions(
+    request: &pb::AgentRunRequest,
+) -> Option<&pb::InterruptedPendingToolCallResolutions> {
+    match request.action.as_ref()?.action.as_ref()? {
+        pb::conversation_action::Action::UserMessageAction(action) => {
+            action.interrupted_pending_tool_call_resolutions.as_ref()
+        }
+        _ => None,
+    }
+}
+
+/// A pending call is only replayed on resume when re-dispatching it cannot
+/// repeat a side effect (the client may have already executed it before the
+/// run was interrupted).
+fn replay_safe_tool(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "read" | "grep" | "glob" | "readlints" | "websearch" | "webfetch"
+    )
+}
+
+fn pending_round_messages(
+    pending: &PendingRound,
+    results: &HashMap<String, (String, bool)>,
+    fallback: &str,
+) -> Vec<CanonicalMessage> {
+    let digest = BlobId::digest(pending.raw.as_bytes()).to_base64();
+    let mut messages = vec![CanonicalMessage {
+        message_id: format!("cursor-pending:{digest}:assistant"),
+        role: Role::Assistant,
+        origin: Origin::Assistant,
+        content: MessageContent::Assistant {
+            text: pending.round.assistant.text.clone(),
+            thinking: pending.round.assistant.thinking.clone(),
+            tool_round_id: Some(crate::model::ToolRoundId::new(format!(
+                "cursor-pending:{digest}"
+            ))),
+            replay_state: pending.round.assistant.replay_state.clone(),
+            tool_calls: pending
+                .round
+                .calls
+                .iter()
+                .map(|call| ToolCallContent {
+                    index: call.index,
+                    call_id: call.call_id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                })
+                .collect(),
+        },
+        runtime_event_id: None,
+    }];
+    for call in &pending.round.calls {
+        let (content, is_error) = results
+            .get(&call.call_id)
+            .cloned()
+            .unwrap_or_else(|| (fallback.to_string(), true));
+        messages.push(CanonicalMessage {
+            message_id: format!("cursor-pending:{digest}:{}:result", call.call_id),
+            role: Role::Tool,
+            origin: Origin::Tool,
+            content: MessageContent::ToolResult(ToolResultContent {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                content,
+                is_error,
+                image: None,
+                provider_parts: Vec::new(),
+            }),
+            runtime_event_id: None,
+        });
+    }
+    messages
+}
+
+/// Returns the store checkpoint that already contains settled results for
+/// every call of a pending round, so a stale client checkpoint does not rewind
+/// them out of the model context.
+async fn settled_store_head(
+    store: &Store,
+    records: &[crate::store::PendingCallRecord],
+    call_ids: &[String],
+) -> Result<Option<CheckpointId>> {
+    for record in records.iter().filter(|record| record.completed) {
+        let head = record.run_head_checkpoint_id;
+        let messages = store.load_checkpoint_messages(head).await?;
+        let every_call_present = call_ids.iter().all(|call_id| {
+            messages.iter().any(|message| {
+                matches!(
+                    &message.content,
+                    MessageContent::ToolResult(result) if result.call_id == *call_id
+                )
+            })
+        });
+        if every_call_present {
+            return Ok(Some(head));
+        }
+    }
+    Ok(None)
 }
 
 fn runtime_message_text(message: &CanonicalMessage) -> Result<String> {

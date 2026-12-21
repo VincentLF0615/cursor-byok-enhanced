@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::model::{CanonicalMessage, RunId, ToolResult};
 
-use super::{CommandResult, MessageBatch, RunCommand};
+use super::{CommandResult, InterruptedToolResult, MessageBatch, RunCommand};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunPhase {
@@ -62,6 +62,7 @@ pub struct RunHandle {
     phase: RunPhaseControl,
     commands: mpsc::UnboundedSender<RunCommand>,
     cancellation: CancellationToken,
+    interrupt_resolutions: Arc<Mutex<Vec<InterruptedToolResult>>>,
 }
 
 impl RunHandle {
@@ -70,12 +71,14 @@ impl RunHandle {
         phase: RunPhaseControl,
         commands: mpsc::UnboundedSender<RunCommand>,
         cancellation: CancellationToken,
+        interrupt_resolutions: Arc<Mutex<Vec<InterruptedToolResult>>>,
     ) -> Self {
         Self {
             run_id,
             phase,
             commands,
             cancellation,
+            interrupt_resolutions,
         }
     }
 
@@ -92,21 +95,25 @@ impl RunHandle {
         event_id: String,
         messages: Vec<CanonicalMessage>,
     ) -> CommandResult {
-        self.submit_messages(event_id, messages, false).await
+        self.submit_messages(event_id, messages, Vec::new(), false)
+            .await
     }
 
     pub async fn break_messages(
         &self,
         event_id: String,
         messages: Vec<CanonicalMessage>,
+        interrupted: Vec<InterruptedToolResult>,
     ) -> CommandResult {
-        self.submit_messages(event_id, messages, true).await
+        self.submit_messages(event_id, messages, interrupted, true)
+            .await
     }
 
     async fn submit_messages(
         &self,
         event_id: String,
         messages: Vec<CanonicalMessage>,
+        interrupted: Vec<InterruptedToolResult>,
         should_break: bool,
     ) -> CommandResult {
         let (result, delivered) = oneshot::channel();
@@ -114,6 +121,7 @@ impl RunHandle {
             event_id,
             messages,
             result,
+            interrupted,
         };
         let command = if should_break {
             RunCommand::BreakMessages(batch)
@@ -151,6 +159,17 @@ impl RunHandle {
     pub fn cancel(&self) {
         self.cancellation.cancel();
         let _ = self.commands.send(RunCommand::Cancel);
+    }
+
+    /// Cancels the run while handing the tool round the results the client
+    /// already produced for the pending calls it interrupted (Cursor
+    /// `CancelAction.interrupted_pending_tool_call_resolutions`). The round
+    /// commits these instead of the generic interrupted text.
+    pub fn cancel_with_resolutions(&self, resolutions: Vec<InterruptedToolResult>) {
+        if !resolutions.is_empty() {
+            *self.interrupt_resolutions.lock() = resolutions;
+        }
+        self.cancel();
     }
 
     pub fn cancellation(&self) -> CancellationToken {

@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.48**，对应插件 `0.3.1`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.49**，对应插件 `0.3.2`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -197,7 +197,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.48
+  --version          → 输出 0.2.49
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -217,7 +217,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.48`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.49`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -387,6 +387,26 @@ is_background =
 
 **测试**：新增 `inbox` 单测（Stale/Duplicate）、`agent_stream` 无模型首帧与同 request_id 第二流用例、`interrupt` 的 InjectContext 同 conversation 重定向与非 owner transport 转发/状态回显集成用例。
 
+### 4.11 取消结清、Resume 守卫与用户消息不丢（issue #45/#46/#47，0.2.49）
+
+**现象**（0.3.1 复现）：
+
+- 场景 B：旧 Run 在 Shell 工具轮等待时被取消后 `pending_tool_calls` 保留；4 分钟后带旧 `conversation_state` 的 `ResumeAction` 触发 `resuming pending tool round from conversation state`，原样重放已派发过的 Shell，客户端不响应，Run 在 `provider_call_index=-1` 停留 17 分钟，前台追问因客户端认为有活跃 Run 而本地排队。
+- 场景 A：取消后 60ms 起的 `background_task_completion` 作为独立 root Run 继续旧任务；旧 pending 工具轮被 `ignoring pending tool calls from conversation state for non-resume action` 丢弃；前台追问（InjectContext/跨流）在不同窗口（prepare / finalizing / 无活跃 run / expected_run_id 不可解析）被拒绝或静默丢弃；被拒绝的 `injection_id` 占用去重名额导致同 id 重试永久忽略；closing 时入队 pending 的消息无人消费。
+- 轻量模式：0.2.47/0.2.48 的单连接内存库在 SQLx 丢弃并重建连接（被中止的查询会留下不一致连接，触发 `check_idle_conn` ping 失败）后打开一个全新的 `:memory:` 空库，随后出现 `no such table: runs / conversation_checkpoints`，取消后的注入直接失败。
+
+**机制**：
+
+- **取消结清**（`run/tool_round.rs`）：取消（`RunCommand::Cancel` / cancellation token）对未完成调用逐个 `commit_tool_result` 为 interrupted（`pending tool call settled as interrupted`，`resolved_by_client` 标记客户端 resolutions），取消路径不挂 checkpoint barrier（不让 Blob ack 阻塞 canceled 结束帧）；`BreakMessages` 路径复用客户端 `UserMessageAction.interrupted_pending_tool_call_resolutions`；`CancelAction` 的 resolutions 经 `RunHandle::cancel_with_resolutions` 传入。`tools::interrupted_resolution_text` 复用正常 Shell 结果渲染，`TaskResult` 取 suffix/error。
+- **Resume 守卫**（`compile/run.rs`）：`decode_pending_round` 区分 resume（严格）与新 turn（容忍并告警）；`store::pending_call_records` 按 conversation + call_id 查询 `tool_round_calls` 状态。纯只读调用（Read/Grep/Glob/ReadLints/WebSearch/WebFetch）允许重放；含副作用工具或已有 store 记录时不重放：优先客户端 resolutions → store 已完成结果 → `interrupted before it returned a result`，并可用 `settled_store_head`（head checkpoint 已包含全部结果时）作为 base；新 turn 的旧 pending 编成 `cursor-pending:<digest>` assistant + tool 消息写入 `initial_messages`（若 base 已含结果则跳过，不重复）。
+- **Resume 看门狗**（`run/tool_round.rs`）：`resumed` 轮次带 120 秒（`CURSOR_BRIDGE_RESUME_TOOL_TIMEOUT_MS` / `set_resume_tool_timeout`）超时：结清剩余调用、发送 `RunEvent::ToolRoundTimedOut`（output 侧 `interrupt_for_message` + `codec::abort`，迟到结果被 `is_interrupted` 丢弃）、继续模型循环；所有工具轮每 30 秒记录 `tool round still waiting for client tool results`。
+- **投递不丢**（`conversation/runtime.rs`）：`RuntimeAction` 投递只判断 generation 的 `runtime_actions` 通道是否存活（覆盖 prepare/finalizing）；失败时 `start_request_for_action` 依次回放当前请求或 registry 记住的会话请求模板；`ForwardAction` 接受 `Start`；`InjectContextAction` 在投递前把同会话别名的 `expected_run_id` 重定向到本 transport 的 request id，无法归属或指向其它会话仍拒绝；`spawn_run_request` 额外记录 `prepared.run_id`（`<request_id>:<hex>`）别名；`RunFinished(TurnCompleted)` 检测 `registry.has_pending` 并以最近请求启动下一代；`cancel_with_resolutions` 同时覆盖 `prepare` 阶段（无 RunHandle 时取消 superseded 并发送 canceled RunFinished）。
+- **去重**：`output::forward_injection` 的拒绝路径不再 `insert(injection_id)`；同 id 重试可被重新评估。
+- **诊断**：`bidi::interrupted_resolution_summary` 在 `trace_metadata` 输出 `interrupted_resolutions` / `resolution_tool_call_ids`（仅 id）；`handlers.rs` / `agent_stream.rs` 接收日志带同样字段；`CURSOR_BRIDGE_LOG_FILTER` 允许轻量模式在不切换存储模式时打开 INFO 日志。
+- **轻量内存库**（`store/sqlite.rs`）：`connect_lite()` 使用 `file:magpie-lite-<pid>-<seq>?mode=memory&cache=shared` + 进程级锚点连接（`Store::lite_anchor`），连接池重建连接时仍共享同一库；`lite_store_keeps_schema_and_data_when_the_pool_replaces_its_connection` 覆盖强制关闭唯一连接后的查询。
+
+**测试**：`resume_and_cancel.rs` 新增 6 项、`resume_timeout.rs` 1 项、`store::sqlite` 1 项；全量 `cargo test -p cursor-server` 通过。
+
 ---
 
 ## 5. MCP 大目录与请求上下文投影
@@ -424,9 +444,10 @@ is_background =
 
 ### 6.2 轻量内存库
 
-`Store::connect_lite()` 使用 `sqlite::memory:` + `shared_cache`：
+`Store::connect_lite()` 使用稳定的命名共享内存库 + 进程级锚点连接（0.2.49 起）：
 
-- `min_connections(1)`、无 idle timeout、无 max lifetime，保证进程生命周期内库与 schema 不消失；
+- URI 形如 `file:magpie-lite-<pid>-<seq>?mode=memory&cache=shared`，`shared_cache(true)`、`min_connections(1)`、无 idle timeout、无 max lifetime；
+- 额外打开一条不参与查询的 `SqliteConnection`（`Store::lite_anchor`）持有到进程结束：即便 SQLx 丢弃并重建连接池连接（例如被中止的查询留下不一致连接），新连接仍打开同一个库，schema 与已提交数据不丢（0.2.47/0.2.48 的 `sqlite::memory:` 会在重建后得到空库并报 `no such table`）；
 - 不使用 WAL，journal mode 为 memory；
 - 普通模式保持 WAL、`cache_size=-8192`、`mmap_size=64MiB`。
 

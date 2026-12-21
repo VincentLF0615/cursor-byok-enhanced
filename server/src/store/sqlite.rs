@@ -1,14 +1,30 @@
 //! Initializes and configures SQLite storage.
-use std::{str::FromStr, time::Duration};
+use std::{
+    str::FromStr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use sqlx::{
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-    SqlitePool,
+    sqlite::{
+        SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions,
+        SqliteSynchronous,
+    },
+    Connection, SqlitePool,
 };
 
 use crate::Result;
 
 use super::{migrations, writer::WriteCoordinator};
+
+/// Distinguishes multiple in-memory databases created in one process (tests,
+/// desktop plus headless in the same binary family). The name, not just the
+/// shared-cache flag, is what lets a replacement connection open the same
+/// database.
+static LITE_DATABASE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub struct Store {
@@ -17,6 +33,13 @@ pub struct Store {
     /// True for the in-memory light mode. Recording, trace collection and
     /// diagnostics key off this flag so the normal mode path stays untouched.
     lite: bool,
+    /// A dedicated connection that keeps the named shared in-memory database
+    /// alive for the whole process lifetime. Without it, a pool connection
+    /// replacement (for example after a cancelled query leaves a connection
+    /// inconsistent and SQLx discards it) opens a brand-new empty in-memory
+    /// database and every query fails with `no such table`.
+    #[allow(dead_code)]
+    lite_anchor: Option<Arc<parking_lot::Mutex<SqliteConnection>>>,
 }
 
 impl Store {
@@ -40,13 +63,21 @@ impl Store {
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
         let mut pool = SqlitePoolOptions::new().max_connections(if in_memory { 1 } else { 8 });
+        let mut lite_anchor = None;
         if in_memory {
-            // The in-memory database lives exactly as long as its connection.
-            // A single connection pinned for the process lifetime both keeps
-            // the schema alive and avoids SQLite shared-cache table locks,
-            // which return SQLITE_LOCKED without honouring busy_timeout when
-            // concurrent connections read and write the same table.
+            // A single connection pinned for the process lifetime keeps the
+            // schema alive and avoids SQLite shared-cache table locks (which
+            // return SQLITE_LOCKED without honouring busy_timeout when
+            // concurrent connections read and write the same table). A stable
+            // shared name plus an anchor connection keep the database itself
+            // alive if SQLx ever discards and reopens the pool connection.
+            let name = format!(
+                "file:magpie-lite-{}-{}?mode=memory&cache=shared",
+                std::process::id(),
+                LITE_DATABASE_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
             options = options
+                .filename(name)
                 .create_if_missing(false)
                 .journal_mode(SqliteJournalMode::Memory)
                 .synchronous(SqliteSynchronous::Normal)
@@ -55,6 +86,9 @@ impl Store {
                 .min_connections(1)
                 .idle_timeout(None::<Duration>)
                 .max_lifetime(None::<Duration>);
+            lite_anchor = Some(Arc::new(parking_lot::Mutex::new(
+                SqliteConnection::connect_with(&options).await?,
+            )));
         } else {
             options = options
                 .create_if_missing(true)
@@ -70,6 +104,7 @@ impl Store {
             pool,
             writes: WriteCoordinator::default(),
             lite: in_memory,
+            lite_anchor,
         })
     }
 
@@ -115,6 +150,25 @@ mod tests {
         for task in tasks {
             task.await.unwrap();
         }
+        assert_eq!(store.pool().size(), 1);
+    }
+
+    #[tokio::test]
+    async fn lite_store_keeps_schema_and_data_when_the_pool_replaces_its_connection() {
+        let store = Store::connect_lite().await.unwrap();
+        store.set_detailed_logging(true).await.unwrap();
+        assert!(store.detailed_logging().await.unwrap());
+
+        // Force SQLx to close the pool's only connection and open a
+        // replacement on the next query, like it does after a cancelled query
+        // leaves a connection inconsistent.
+        let connection = store.pool().acquire().await.unwrap();
+        connection.close().await.unwrap();
+
+        assert!(
+            store.detailed_logging().await.unwrap(),
+            "replacement connection must open the same named in-memory database"
+        );
         assert_eq!(store.pool().size(), 1);
     }
 }

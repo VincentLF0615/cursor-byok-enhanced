@@ -22,7 +22,7 @@ pub(super) fn output(
     }
 }
 
-fn shell(value: &pb::ShellResult) -> Result<(String, bool)> {
+pub(super) fn shell(value: &pb::ShellResult) -> Result<(String, bool)> {
     use pb::shell_result::Result as R;
     let output = match value.result.as_ref().ok_or_else(|| missing("shell"))? {
         R::Success(success) if value.is_background == Some(true) => {

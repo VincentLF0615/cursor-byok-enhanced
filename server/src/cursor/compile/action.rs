@@ -3,6 +3,7 @@
 use crate::{
     cursor::protocol::proto::agent::v1 as pb,
     model::{CanonicalMessage, RunId},
+    run::InterruptedToolResult,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +19,9 @@ pub struct CompiledMessages {
     pub target_run_id: Option<RunId>,
     pub messages: Vec<CanonicalMessage>,
     pub delivery: MessageDelivery,
+    /// Client-provided results for pending tool calls interrupted by this
+    /// message (see [`InterruptedToolResult`]).
+    pub interrupted: Vec<InterruptedToolResult>,
 }
 
 impl CompiledMessages {
@@ -27,8 +31,40 @@ impl CompiledMessages {
             target_run_id: None,
             messages: Vec::new(),
             delivery: MessageDelivery::Ignore,
+            interrupted: Vec::new(),
         }
     }
+}
+
+/// Fallback text for a pending tool call whose client-provided interrupted
+/// resolution is missing.
+pub(crate) const INTERRUPTED_TOOL_RESULT: &str =
+    "Tool execution was interrupted before it returned a result.";
+
+/// Converts the client-provided `interrupted_pending_tool_call_resolutions`
+/// attached to a `CancelAction` / `UserMessageAction` into run-layer results.
+pub(crate) fn interrupted_tool_results(
+    resolutions: Option<&pb::InterruptedPendingToolCallResolutions>,
+) -> Vec<InterruptedToolResult> {
+    let Some(resolutions) = resolutions else {
+        return Vec::new();
+    };
+    resolutions
+        .resolutions
+        .iter()
+        .filter(|resolution| !resolution.tool_call_id.is_empty())
+        .map(|resolution| {
+            let (content, is_error) = match resolution.resolution.as_ref() {
+                Some(resolution) => crate::cursor::tools::interrupted_resolution_text(resolution),
+                None => (INTERRUPTED_TOOL_RESULT.into(), true),
+            };
+            InterruptedToolResult {
+                call_id: resolution.tool_call_id.clone(),
+                content,
+                is_error,
+            }
+        })
+        .collect()
 }
 
 pub fn delivery(action: &pb::conversation_action::Action) -> MessageDelivery {

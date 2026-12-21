@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.49 — 2026-12-21
+
+- **修复（issue #45/#46/#47 在 0.3.1 上复现：取消后 pending 工具轮残留、Resume 重放旧工具阻塞新指令、追问在流内/跨流丢失）**：
+  - **取消结清 pending 工具轮**：`run/tool_round.rs` 在取消（`RunCommand::Cancel` / cancellation token）时把本轮未完成调用提交为 interrupted 结果（日志 `pending tool call settled as interrupted`），不再把 `pending_tool_calls` 留给客户端；取消路径不等待 checkpoint Blob 确认，慢/不读的客户端不会阻塞 canceled 结束帧。支持 Cursor `CancelAction.interrupted_pending_tool_call_resolutions`（`ShellResult` 复用正常 Shell 结果渲染、`TaskResult` 取 suffix/error；`UserMessageAction` 携带的 resolutions 同样生效）。
+  - **Resume 不重复派发**：`compile::prepare` 不再无条件信任 `conversation_state.pending_tool_calls`：
+    - 纯只读 pending 轮（Read / Grep / Glob / ReadLints / WebSearch / WebFetch）允许重放，保留 Cursor checkpoint 恢复语义；
+    - 含副作用工具（Shell / Write / Edit / Delete / Task / MCP 等）或 store 已有派发记录的轮次不重放：优先使用 store 已结清结果与客户端 resolutions，缺失的记 interrupted；若 store 某个 run 的 checkpoint head 已包含全部结果，则以该 head 为 base，避免回退掉引擎已写入的中断结果；
+    - 新 turn（UserMessage / InjectContext / StartPlan / BackgroundTaskCompletion）携带旧 pending 时，把旧 assistant + tool 结果作为 interrupted 写入历史（与 base 已有内容去重），不再静默丢弃或重放。
+  - **Resume 工具轮看门狗**：重放的 pending 工具轮默认 120 秒无客户端结果（`CURSOR_BRIDGE_RESUME_TOOL_TIMEOUT_MS` 可调）即按 interrupted 结清、向客户端发 abort 并继续模型循环（`resumed tool round timed out waiting for client results`）；超时后的迟到结果按 interrupted 丢弃，不会把仍在运行的模型轮打断为 Protocol 错误。所有工具轮每 30 秒记录一次等待进度（`tool round still waiting for client tool results`）。
+  - **用户文本不丢**：
+    - `UserMessageAction` / `BackgroundTaskCompletionAction` / `InjectContextAction` 不再以 `RunPhase::Running` 为投递前提（prepare 阶段缓冲、finalizing 阶段入队），通道存活即投递；
+    - 投递失败时依次回放当前 generation 请求、或使用 registry 记住的该会话最后一次请求模板（`remember_conversation_request`，已剥离 `conversation_state`/`pre_fetched_blobs`/`run_id`）启动新 generation；`ForwardAction` 的 `Start` 结果会真正启动新 generation；`prepare` 阶段收到取消会取消准备中的 generation 并以 canceled 结束流；
+    - `InjectContextAction` 先按同会话别名把 `expected_run_id` 重定向到活跃 request id（别名额外记录引擎执行 `run_id` = `<request_id>:<hex>`）；指向其他会话仍拒绝，不跨会话串话；被拒绝的 `injection_id` 不占用去重名额，同 id 重试可重新评估；
+    - 运行 TurnCompleted 时若 registry 有因 closing 入队的 pending 消息，自动按该会话最近请求启动下一代消费，不再饥饿。
+  - **诊断**：`bidi::trace_metadata` / `bidi append received` / `agent run stream message received` 新增 `interrupted_resolutions` 与 `resolution_tool_call_ids`（仅 id，无正文）；新增 `pending tool call settled as interrupted`（`resolved_by_client`）、`skipping replay of pending tool round; settling as interrupted`（`unsafe_tools`/`using_store_head`）、`replaying pending tool round from conversation state`、`resumed tool round timed out waiting for client results`、`starting new generation for ...`、`starting next generation for queued runtime messages` 等日志；轻量模式可用 `CURSOR_BRIDGE_LOG_FILTER`（如 `cursor_server=info`）临时打开 INFO 日志而不切换存储模式。
+  - **轻量模式内存库不再丢 schema/数据**：`connect_lite()` 改为稳定的命名共享内存库（`file:magpie-lite-<pid>-<seq>?mode=memory&cache=shared`）并保持一条进程级锚点连接；当 SQLx 丢弃并重建连接池连接（例如被中止的查询留下不一致连接）时，新连接仍打开同一库，不再出现 `no such table: runs / conversation_checkpoints`（0.3.1 轻量模式下取消后的注入因此直接失败）。
+  - **测试**：`server/tests/resume_and_cancel.rs` 新增 6 项（取消结清 + 同会话 Resume 不重放、CancelAction ShellResult resolution、无 store 历史的有副作用调用不重放、只读调用仍重放、Turn 结束后 InjectContext 启动新 generation、后台完成跨 transport 追问只处理一次）；新增 `server/tests/resume_timeout.rs`（看门狗超时、abort、迟到结果丢弃）；`store::sqlite` 新增连接重建后 schema/数据保留测试；全量 `cargo test -p cursor-server` 通过（267 lib + 全部集成测试）。
+- 版本号升至 0.2.49。
+
 ## 0.2.48 — 2026-12-20
 
 - **修复（多工具调用工具轮竞态导致子代理/流中断 `settled tool round has no completion barrier`）**：

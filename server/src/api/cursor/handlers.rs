@@ -515,6 +515,14 @@ async fn bidi_handler(
             .get("user_message_id")
             .and_then(|value| value.as_str())
             .unwrap_or(""),
+        interrupted_resolutions = trace_metadata
+            .get("interrupted_resolutions")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        resolution_tool_call_ids = trace_metadata
+            .get("resolution_tool_call_ids")
+            .and_then(|value| value.as_str())
+            .unwrap_or(""),
         pending_tool_calls = trace_metadata
             .get("pending_tool_calls")
             .and_then(|value| value.as_u64())

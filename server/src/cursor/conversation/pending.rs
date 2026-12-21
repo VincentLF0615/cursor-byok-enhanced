@@ -23,4 +23,8 @@ impl PendingMessages {
         self.event_ids.clear();
         self.queued.drain(..)
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.queued.is_empty()
+    }
 }

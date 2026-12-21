@@ -111,7 +111,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
                 "context_window_tokens":m.context.filter(|v| *v > 0),
-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.48"}
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.49"}
             });
             if let Some(endpoint) = openai_endpoint {
                 value["openai_endpoint"] = json!(endpoint);
@@ -146,9 +146,16 @@ fn init_diagnostics(lite: bool) {
     use tracing_subscriber::prelude::*;
     // Lite mode keeps only error-level diagnostics so a protocol or store
     // failure still reaches engine.log; normal forwarding stays silent.
+    // `CURSOR_BRIDGE_LOG_FILTER` (for example `cursor_server=info`) overrides
+    // the filter for field diagnosis without changing the storage mode.
     // Normal mode keeps RUST_LOG.
     let filter = if lite {
-        tracing_subscriber::EnvFilter::new("cursor_server=error")
+        match std::env::var("CURSOR_BRIDGE_LOG_FILTER") {
+            Ok(value) if !value.trim().is_empty() => {
+                tracing_subscriber::EnvFilter::new(value.trim())
+            }
+            _ => tracing_subscriber::EnvFilter::new("cursor_server=error"),
+        }
     } else {
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| "cursor_server=info".into())
@@ -175,11 +182,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.48");
+        println!("0.2.49");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.48\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.49\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.

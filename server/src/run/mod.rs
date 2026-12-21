@@ -18,3 +18,4 @@ pub use event::*;
 pub use handle::*;
 pub use model_cycle::*;
 pub use port::*;
+pub use tool_round::{resume_tool_timeout, set_resume_tool_timeout};

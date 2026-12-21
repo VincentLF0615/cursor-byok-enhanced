@@ -522,6 +522,20 @@ impl ConversationOutput {
                         calls.clear();
                         streams.clear();
                     }
+                    RunEvent::ToolRoundTimedOut {
+                        round_id,
+                        tool_call_ids,
+                    } => {
+                        tracing::warn!(
+                            request_id = self.handle.request_id(),
+                            round_id = %round_id,
+                            tool_call_ids = tool_call_ids.join(","),
+                            "resumed tool round timed out; aborting in-flight executions"
+                        );
+                        for id in self.tool_runtime.interrupt_for_message().await {
+                            let _ = self.handle.emit(&codec::abort(id));
+                        }
+                    }
                     RunEvent::MessagesCommitted(state) => {
                         if matches!(&state.cause, CommitCause::RuntimeEvent { .. }) {
                             response_text.clear();
@@ -978,10 +992,14 @@ impl ConversationOutput {
             &self.blob_sync,
         )
         .await?;
+        let interrupted = crate::cursor::compile::interrupted_tool_results(
+            action.interrupted_pending_tool_call_resolutions.as_ref(),
+        );
         self.queue_injection(
             injection_id,
             Some(user_message),
             message,
+            interrupted,
             origin,
             InjectionState {
                 active_round,
@@ -1021,6 +1039,7 @@ impl ConversationOutput {
             format!("background-completion:{event_id}"),
             Some(user_message),
             message,
+            Vec::new(),
             origin,
             InjectionState {
                 active_round,
@@ -1079,7 +1098,9 @@ impl ConversationOutput {
             let rejected = events::context_injection_rejected(action.injection_id.clone(), reason);
             self.handle.emit(&rejected)?;
             self.emit_origin(origin, &rejected);
-            self.injection_ids.insert(action.injection_id);
+            // Do not record the injection id: a rejection must not consume the
+            // retry slot of the queued user message. The runtime retargets
+            // actions that belong to this conversation before they reach here.
             return Ok(());
         }
         let user_message = match action.payload.as_ref() {
@@ -1094,6 +1115,7 @@ impl ConversationOutput {
             action.injection_id,
             user_message,
             message,
+            Vec::new(),
             origin,
             InjectionState {
                 active_round,
@@ -1106,11 +1128,13 @@ impl ConversationOutput {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn queue_injection(
         &mut self,
         injection_id: String,
         user_message: Option<pb::UserMessage>,
         message: crate::model::CanonicalMessage,
+        interrupted: Vec<crate::run::InterruptedToolResult>,
         origin: Option<&TransportHandle>,
         state: InjectionState<'_>,
     ) -> Result<()> {
@@ -1163,6 +1187,7 @@ impl ConversationOutput {
                         target_run_id: None,
                         messages: vec![message],
                         delivery: MessageDelivery::BreakMessages,
+                        interrupted,
                     },
                 )
                 .await;

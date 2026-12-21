@@ -13,11 +13,26 @@ pub enum CommandResult {
     StaleTarget,
 }
 
+/// A result the client already produced for a pending tool call that it
+/// interrupted (Cursor `interrupted_pending_tool_call_resolutions` on
+/// `CancelAction` / `UserMessageAction`). Resuming or cancelling a tool round
+/// commits these instead of inventing a generic interrupted result, and a
+/// replayed round never re-dispatches a call that carries one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptedToolResult {
+    pub call_id: String,
+    pub content: String,
+    pub is_error: bool,
+}
+
 #[derive(Debug)]
 pub struct MessageBatch {
     pub event_id: String,
     pub messages: Vec<CanonicalMessage>,
     pub result: oneshot::Sender<CommandResult>,
+    /// Client-provided results for pending tool calls interrupted by this
+    /// message. Empty for ordinary insertions.
+    pub interrupted: Vec<InterruptedToolResult>,
 }
 
 impl MessageBatch {

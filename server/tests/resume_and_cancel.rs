@@ -73,6 +73,42 @@ impl Session {
             return Some(Frame::End(String::from_utf8_lossy(&payload).to_string()));
         }
         let server = pb::AgentServerMessage::decode(payload).unwrap();
+        // A request without an inline RequestContext asks the client over the
+        // exec protocol (id 0). Answer like the real client does.
+        if let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = &server.message {
+            if exec.id == 0
+                && matches!(
+                    exec.message,
+                    Some(pb::exec_server_message::Message::RequestContextArgs(_))
+                )
+            {
+                self.send_message(pb::agent_client_message::Message::ExecClientControlMessage(
+                    pb::ExecClientControlMessage {
+                        message: Some(pb::exec_client_control_message::Message::StreamClose(
+                            pb::ExecClientStreamClose { id: 0 },
+                        )),
+                    },
+                ))
+                .await;
+                self.send_message(pb::agent_client_message::Message::ExecClientMessage(
+                    pb::ExecClientMessage {
+                        id: 0,
+                        message: Some(pb::exec_client_message::Message::RequestContextResult(
+                            pb::RequestContextResult {
+                                result: Some(pb::request_context_result::Result::Success(
+                                    pb::RequestContextSuccess {
+                                        request_context: Some(pb::RequestContext::default()),
+                                        ..Default::default()
+                                    },
+                                )),
+                            },
+                        )),
+                        ..Default::default()
+                    },
+                ))
+                .await;
+            }
+        }
         if let Some(pb::agent_server_message::Message::KvServerMessage(kv)) = &server.message {
             let reply = match &kv.message {
                 Some(pb::kv_server_message::Message::GetBlobArgs(_)) => pb::KvClientMessage {
@@ -293,11 +329,12 @@ async fn pump_until<F>(
 fn exec_count(messages: &[pb::AgentServerMessage]) -> usize {
     messages
         .iter()
-        .filter(|message| {
-            matches!(
-                message.message,
-                Some(pb::agent_server_message::Message::ExecServerMessage(_))
-            )
+        .filter(|message| match &message.message {
+            Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => !matches!(
+                exec.message,
+                Some(pb::exec_server_message::Message::RequestContextArgs(_))
+            ),
+            _ => false,
         })
         .count()
 }
@@ -338,8 +375,12 @@ async fn inject_context_run_request_starts_a_turn_instead_of_resuming_pending_to
         "injected user message must reach the model context: {history}"
     );
     assert!(
-        !history.contains("call-1"),
-        "pending tools must stay ignored: {history}"
+        history.contains("interrupted before it returned a result"),
+        "pending tool calls must be recorded as interrupted instead of replayed or dropped: {history}"
+    );
+    assert!(
+        history.contains("call-1") && history.contains("call-2"),
+        "pending tool call ids must stay in history as interrupted tool results: {history}"
     );
     let messages = store
         .load_current_messages(&ConversationId::new("conversation"))
@@ -389,7 +430,10 @@ async fn start_plan_run_request_starts_a_turn_with_its_user_message() {
     assert_eq!(exec_count(&collected), 0);
     let history = history_text(&provider, 0);
     assert!(history.contains("plan this task"), "{history}");
-    assert!(!history.contains("call-1"), "{history}");
+    assert!(
+        history.contains("interrupted before it returned a result"),
+        "pending tool calls must be settled as interrupted for a new turn: {history}"
+    );
 }
 
 #[tokio::test]
@@ -687,4 +731,695 @@ async fn injection_from_another_transport_breaks_an_active_resumed_tool_round() 
         run_status(&store, "resume-followup").await.as_deref(),
         Some("running")
     );
+}
+
+fn pending_single_call_json(tool_name: &str, args: serde_json::Value) -> String {
+    serde_json::json!({
+        "role": "assistant",
+        "id": "1",
+        "content": [
+            {"type": "text", "text": "staged"},
+            {
+                "type": "tool-call",
+                "toolCallId": "call-1",
+                "toolName": tool_name,
+                "args": args
+            }
+        ],
+        "providerOptions": {"cursor": {
+            "pendingToolCallStartedAtMs": 12345,
+            "pendingToolExecutionContracts": {
+                "call-1": {
+                    "toolCallId": "call-1",
+                    "outerToolName": tool_name,
+                    "toolIdentifier": "TEST",
+                    "isDynamic": false,
+                    "allowedToolNames": []
+                }
+            }
+        }}
+    })
+    .to_string()
+}
+
+fn pending_state_single(
+    tool_name: &str,
+    args: serde_json::Value,
+) -> pb::ConversationStateStructure {
+    pb::ConversationStateStructure {
+        pending_tool_calls: vec![pending_single_call_json(tool_name, args)],
+        mode: Some(pb::AgentMode::Agent as i32),
+        ..Default::default()
+    }
+}
+
+fn pending_state_single_call(
+    call_id: &str,
+    tool_name: &str,
+    args: serde_json::Value,
+) -> pb::ConversationStateStructure {
+    let pending = serde_json::json!({
+        "role": "assistant",
+        "id": "1",
+        "content": [
+            {"type": "text", "text": "staged"},
+            {
+                "type": "tool-call",
+                "toolCallId": call_id,
+                "toolName": tool_name,
+                "args": args
+            }
+        ],
+        "providerOptions": {"cursor": {
+            "pendingToolCallStartedAtMs": 12345,
+            "pendingToolExecutionContracts": {
+                call_id: {
+                    "toolCallId": call_id,
+                    "outerToolName": tool_name,
+                    "toolIdentifier": "TEST",
+                    "isDynamic": false,
+                    "allowedToolNames": []
+                }
+            }
+        }}
+    })
+    .to_string();
+    pb::ConversationStateStructure {
+        pending_tool_calls: vec![pending],
+        mode: Some(pb::AgentMode::Agent as i32),
+        ..Default::default()
+    }
+}
+
+fn tool_call_response(
+    model_call_id: &str,
+    call_id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::Start {
+            model_call_id: model_call_id.into(),
+        },
+        ModelEvent::ToolCallStart {
+            index: 0,
+            call_id: call_id.into(),
+            name: name.into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 0,
+            delta: arguments.to_string(),
+        },
+        ModelEvent::ToolCallEnd { index: 0 },
+        ModelEvent::Done(FinishReason::ToolUse),
+    ]
+}
+
+async fn wait_for_run_status(store: &Store, request_id: &str, expected: &str) {
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    while run_status(store, request_id).await.as_deref() != Some(expected) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run {request_id} did not reach status {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_settles_pending_round_and_stale_resume_skips_replay() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(tool_call_response(
+        "model-call-1",
+        "call-1",
+        "Shell",
+        serde_json::json!({"command": "sleep 5", "block_until_ms": 90000}),
+    ));
+    provider.push(stop_response("call-2", "resumed after cancel"));
+    let registry = prompt_registry(store.clone(), provider.clone());
+
+    let mut active = Session::open(&registry, "active-cancel").await;
+    active
+        .send(run_request(
+            "conversation-cancel",
+            "client-run-1",
+            user_message_action("run a tool", "user-1"),
+            None,
+        ))
+        .await;
+    loop {
+        if let Some(pb::agent_server_message::Message::ExecServerMessage(_)) =
+            active.next_message().await.message
+        {
+            break;
+        }
+    }
+    let records = store
+        .pending_call_records(
+            &ConversationId::new("conversation-cancel"),
+            &["call-1".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].completed);
+
+    // Stop arrives on a stream that only knows the old client run id alias.
+    let mut cancel = Session::open(&registry, "client-run-1").await;
+    cancel
+        .send_message(pb::agent_client_message::Message::ConversationAction(
+            pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::CancelAction(
+                    pb::CancelAction::default(),
+                )),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let end = active.next_end().await;
+    let end: serde_json::Value = serde_json::from_str(&end).unwrap();
+    assert_eq!(end["error"]["code"], "canceled");
+    wait_for_run_status(&store, "active-cancel", "cancelled").await;
+
+    let records = store
+        .pending_call_records(
+            &ConversationId::new("conversation-cancel"),
+            &["call-1".to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(
+        records[0].completed,
+        "cancel must settle the pending tool call"
+    );
+    assert!(
+        records[0]
+            .result_content
+            .as_deref()
+            .is_some_and(|content| content.contains("cancelled before it completed")),
+        "unexpected settled result: {:?}",
+        records[0].result_content
+    );
+
+    // The client still carries the stale pending assistant; resuming must not
+    // re-dispatch the call nor hang.
+    let mut resumed = Session::open(&registry, "resume-after-cancel").await;
+    resumed
+        .send(run_request(
+            "conversation-cancel",
+            "old-client-run",
+            pb::conversation_action::Action::ResumeAction(pb::ResumeAction::default()),
+            Some(pending_state_single(
+                "Shell",
+                serde_json::json!({"command": "sleep 5", "block_until_ms": 90000}),
+            )),
+        ))
+        .await;
+    let mut collected = Vec::new();
+    pump_until(
+        &mut resumed,
+        &store,
+        |_| provider.requests().len() == 2,
+        &mut collected,
+    )
+    .await;
+    assert_eq!(
+        exec_count(&collected),
+        0,
+        "stale side-effecting pending tool call must not be replayed"
+    );
+    let history = history_text(&provider, 1);
+    assert!(
+        history.contains("cancelled before it completed"),
+        "model context must keep the settled interrupted result: {history}"
+    );
+    let end = resumed.next_end().await;
+    let end: serde_json::Value = serde_json::from_str(&end).unwrap();
+    assert_eq!(end, serde_json::json!({}));
+    wait_for_run_status(&store, "resume-after-cancel", "completed").await;
+}
+
+#[tokio::test]
+async fn cancel_with_client_shell_resolution_records_that_result() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(tool_call_response(
+        "model-shell",
+        "call-1",
+        "Shell",
+        serde_json::json!({"command": "git commit -m test", "block_until_ms": 90000}),
+    ));
+    provider.push(stop_response("call-2", "commit result acknowledged"));
+    let registry = prompt_registry(store.clone(), provider.clone());
+
+    let mut active = Session::open(&registry, "active-shell").await;
+    active
+        .send(run_request(
+            "conversation-shell",
+            "client-shell-run",
+            user_message_action("commit", "user-shell-1"),
+            None,
+        ))
+        .await;
+    loop {
+        if let Some(pb::agent_server_message::Message::ExecServerMessage(_)) =
+            active.next_message().await.message
+        {
+            break;
+        }
+    }
+    let mut cancel = Session::open(&registry, "client-shell-run").await;
+    cancel
+        .send_message(pb::agent_client_message::Message::ConversationAction(
+            pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::CancelAction(pb::CancelAction {
+                    reason: "user stop".into(),
+                    interrupted_pending_tool_call_resolutions: Some(
+                        pb::InterruptedPendingToolCallResolutions {
+                            resolutions: vec![pb::InterruptedPendingToolCallResolution {
+                                tool_call_id: "call-1".into(),
+                                resolution: Some(
+                                    pb::interrupted_pending_tool_call_resolution::Resolution::ShellResult(
+                                        pb::ShellResult {
+                                            result: Some(pb::shell_result::Result::Success(
+                                                pb::ShellSuccess {
+                                                    stdout: "partial commit output".into(),
+                                                    stderr: String::new(),
+                                                    ..Default::default()
+                                                },
+                                            )),
+                                            ..Default::default()
+                                        },
+                                    ),
+                                ),
+                            }],
+                        },
+                    ),
+                })),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let end = active.next_end().await;
+    let end: serde_json::Value = serde_json::from_str(&end).unwrap();
+    assert_eq!(end["error"]["code"], "canceled");
+    wait_for_run_status(&store, "active-shell", "cancelled").await;
+
+    let records = store
+        .pending_call_records(
+            &ConversationId::new("conversation-shell"),
+            &["call-1".to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(records[0].completed);
+    assert_eq!(
+        records[0].result_content.as_deref(),
+        Some("partial commit output"),
+        "client-provided interrupted resolution must be the committed result"
+    );
+    assert!(!records[0].result_is_error);
+
+    // Resuming with the old pending state replays nothing and keeps the
+    // client-provided result in the model context.
+    let mut resumed = Session::open(&registry, "resume-shell").await;
+    resumed
+        .send(run_request(
+            "conversation-shell",
+            "old-shell-run",
+            pb::conversation_action::Action::ResumeAction(pb::ResumeAction::default()),
+            Some(pending_state_single(
+                "Shell",
+                serde_json::json!({"command": "git commit -m test", "block_until_ms": 90000}),
+            )),
+        ))
+        .await;
+    let mut collected = Vec::new();
+    pump_until(
+        &mut resumed,
+        &store,
+        |_| provider.requests().len() == 2,
+        &mut collected,
+    )
+    .await;
+    assert_eq!(
+        exec_count(&collected),
+        0,
+        "side-effecting shell must not be replayed on resume"
+    );
+    let history = history_text(&provider, 1);
+    assert!(
+        history.contains("partial commit output"),
+        "client-provided result must reach the model context: {history}"
+    );
+    let _ = resumed.next_end().await;
+}
+
+#[tokio::test]
+async fn resume_does_not_replay_side_effecting_pending_call_without_store_history() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(stop_response("call-1", "did not rerun shell"));
+    let registry = prompt_registry(store.clone(), provider.clone());
+    let mut resumed = Session::open(&registry, "resume-fresh-shell").await;
+    resumed
+        .send(run_request(
+            "conversation-fresh-shell",
+            "old-fresh-run",
+            pb::conversation_action::Action::ResumeAction(pb::ResumeAction::default()),
+            Some(pending_state_single(
+                "Shell",
+                serde_json::json!({"command": "git commit -m test", "block_until_ms": 90000}),
+            )),
+        ))
+        .await;
+    let mut collected = Vec::new();
+    pump_until(
+        &mut resumed,
+        &store,
+        |_| provider.requests().len() == 1,
+        &mut collected,
+    )
+    .await;
+    assert_eq!(exec_count(&collected), 0);
+    let history = history_text(&provider, 0);
+    assert!(
+        history.contains("interrupted before it returned a result"),
+        "{history}"
+    );
+    let _ = resumed.next_end().await;
+}
+
+#[tokio::test]
+async fn resume_replays_read_only_pending_call_and_commits_its_result() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(stop_response("call-2", "read completed after resume"));
+    let registry = prompt_registry(store.clone(), provider.clone());
+    let mut resumed = Session::open(&registry, "resume-fresh-read").await;
+    resumed
+        .send(run_request(
+            "conversation-fresh-read",
+            "old-fresh-read-run",
+            pb::conversation_action::Action::ResumeAction(pb::ResumeAction::default()),
+            Some(pending_state_single(
+                "Read",
+                serde_json::json!({"path": "/tmp/a"}),
+            )),
+        ))
+        .await;
+    let exec_id = loop {
+        if let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) =
+            resumed.next_message().await.message
+        {
+            break exec.id;
+        }
+    };
+    resumed
+        .send_message(pb::agent_client_message::Message::ExecClientMessage(
+            pb::ExecClientMessage {
+                id: exec_id,
+                message: Some(pb::exec_client_message::Message::ReadResult(
+                    pb::ReadResult {
+                        result: Some(pb::read_result::Result::Success(pb::ReadSuccess {
+                            path: "/tmp/a".into(),
+                            output: Some(pb::read_success::Output::Content("file body".into())),
+                            ..Default::default()
+                        })),
+                    },
+                )),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let mut collected = Vec::new();
+    pump_until(
+        &mut resumed,
+        &store,
+        |_| provider.requests().len() == 1,
+        &mut collected,
+    )
+    .await;
+    let history = history_text(&provider, 0);
+    assert!(history.contains("file body"), "{history}");
+    let _ = resumed.next_end().await;
+}
+
+#[tokio::test]
+async fn context_injection_after_turn_ended_starts_a_new_generation() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(stop_response("call-1", "first answer"));
+    provider.push(stop_response("call-2", "second answer"));
+    let registry = prompt_registry(store.clone(), provider.clone());
+    let mut session = Session::open(&registry, "inject-after-end").await;
+    session
+        .send(run_request(
+            "conversation-after-end",
+            "client-after-run",
+            user_message_action("first question", "user-after-1"),
+            None,
+        ))
+        .await;
+    let mut collected = Vec::new();
+    pump_until(
+        &mut session,
+        &store,
+        |_| provider.requests().len() == 1,
+        &mut collected,
+    )
+    .await;
+    // Keep acknowledging checkpoint Blob frames (Session::try_next does that)
+    // until the run finishes, then give the output loop a moment to drop its
+    // runtime-action receiver so the injection takes the queued-follow-up path.
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    while run_status(&store, "inject-after-end").await.as_deref() != Some("completed") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first turn did not complete"
+        );
+        let _ = session.try_next(Duration::from_millis(30)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    session
+        .send_message(pb::agent_client_message::Message::ConversationAction(
+            pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::InjectContextAction(
+                    pb::InjectContextAction {
+                        injection_id: "after-end-inject".into(),
+                        expected_run_id: "inject-after-end".into(),
+                        payload: Some(pb::inject_context_action::Payload::UserContext(
+                            pb::UserContextInjection {
+                                user_message: Some(pb::UserMessage {
+                                    text: "follow up after completion".into(),
+                                    message_id: "user-after-2".into(),
+                                    mode: pb::AgentMode::Agent as i32,
+                                    ..Default::default()
+                                }),
+                                request_context: Some(pb::RequestContext::default()),
+                            },
+                        )),
+                    },
+                )),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let mut followup = Vec::new();
+    pump_until(
+        &mut session,
+        &store,
+        |_| provider.requests().len() == 2,
+        &mut followup,
+    )
+    .await;
+    let history = history_text(&provider, 1);
+    assert!(
+        history.contains("follow up after completion"),
+        "queued follow-up injection must reach the model context: {history}"
+    );
+}
+
+#[tokio::test]
+async fn background_completion_turn_accepts_cross_transport_follow_up_injection() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    // 1: the old turn dispatches a pending Shell tool call.
+    provider.push(tool_call_response(
+        "call-model-1",
+        "call-1",
+        "Shell",
+        serde_json::json!({"command": "sleep 30", "block_until_ms": 90000}),
+    ));
+    // 2: the background completion turn runs a model cycle that stays open so
+    // the follow-up has to break it.
+    provider.push_pending();
+    // 3: cycle after the follow-up injection.
+    provider.push(stop_response("call-model-3", "switched to markdown"));
+    let registry = prompt_registry(store.clone(), provider.clone());
+
+    let mut old = Session::open(&registry, "run-a").await;
+    old.send(run_request(
+        "conversation-a",
+        "client-a",
+        user_message_action("check config", "user-a"),
+        None,
+    ))
+    .await;
+    loop {
+        if let Some(pb::agent_server_message::Message::ExecServerMessage(_)) =
+            old.next_message().await.message
+        {
+            break;
+        }
+    }
+    let mut stop = Session::open(&registry, "client-a").await;
+    stop.send_message(pb::agent_client_message::Message::ConversationAction(
+        pb::ConversationAction {
+            action: Some(pb::conversation_action::Action::CancelAction(
+                pb::CancelAction::default(),
+            )),
+            ..Default::default()
+        },
+    ))
+    .await;
+    let end = old.next_end().await;
+    let end: serde_json::Value = serde_json::from_str(&end).unwrap();
+    assert_eq!(end["error"]["code"], "canceled");
+
+    // The client dispatches a background completion on its own transport,
+    // still carrying the cancelled turn's pending tool call in its state.
+    let mut background = Session::open(&registry, "run-b").await;
+    background
+        .send(run_request(
+            "conversation-a",
+            "client-b",
+            pb::conversation_action::Action::BackgroundTaskCompletionAction(
+                pb::BackgroundTaskCompletionAction {
+                    completions: vec![pb::BackgroundTaskCompletion {
+                        task_id: "task-1".into(),
+                        kind: pb::BackgroundTaskKind::Shell as i32,
+                        status: pb::BackgroundTaskStatus::Success as i32,
+                        title: "terminal".into(),
+                        reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
+                        tool_call_id: Some("call-bg".into()),
+                        ..Default::default()
+                    }],
+                },
+            ),
+            Some(pending_state_single_call(
+                "call-pending-b",
+                "Shell",
+                serde_json::json!({"command": "sleep 5", "block_until_ms": 90000}),
+            )),
+        ))
+        .await;
+    let mut background_frames = Vec::new();
+    pump_until(
+        &mut background,
+        &store,
+        |_| provider.requests().len() == 2,
+        &mut background_frames,
+    )
+    .await;
+    let background_history = history_text(&provider, 1);
+    assert!(
+        background_history.contains("interrupted before it returned a result"),
+        "the stale pending call must be settled, not replayed or dropped: {background_history}"
+    );
+    assert_eq!(
+        exec_count(&background_frames),
+        0,
+        "a new turn must not replay the cancelled tool round"
+    );
+
+    // The user's follow-up arrives on its own stream, targeted at the old
+    // run alias. It must be retargeted to the active background run, break
+    // its model cycle and reach the model context exactly once.
+    let mut follower = Session::open(&registry, "follow-up-c").await;
+    follower
+        .send_message(pb::agent_client_message::Message::ConversationAction(
+            pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::InjectContextAction(
+                    pb::InjectContextAction {
+                        injection_id: "injection-a".into(),
+                        expected_run_id: "client-a".into(),
+                        payload: Some(pb::inject_context_action::Payload::UserContext(
+                            pb::UserContextInjection {
+                                user_message: Some(pb::UserMessage {
+                                    text: "switch to direct markdown output".into(),
+                                    message_id: "follow-up-msg".into(),
+                                    mode: pb::AgentMode::Agent as i32,
+                                    ..Default::default()
+                                }),
+                                request_context: Some(pb::RequestContext::default()),
+                            },
+                        )),
+                    },
+                )),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let mut follower_frames = Vec::new();
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    while provider.requests().len() < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "follow-up injection did not break the background model cycle"
+        );
+        if let Some(Frame::Message(message)) = background.try_next(Duration::from_millis(20)).await
+        {
+            background_frames.push(*message);
+        }
+        if let Some(Frame::Message(message)) = follower.try_next(Duration::from_millis(20)).await {
+            follower_frames.push(*message);
+        }
+    }
+    let history = history_text(&provider, 2);
+    assert!(
+        history.contains("switch to direct markdown output"),
+        "follow-up must reach the model context: {history}"
+    );
+    assert!(
+        follower_frames.iter().any(|message| matches!(
+            message.message,
+            Some(pb::agent_server_message::Message::InteractionUpdate(
+                pb::InteractionUpdate {
+                    message: Some(pb::interaction_update::Message::ContextInjectionState(
+                        pb::ContextInjectionStateUpdate { .. }
+                    )),
+                }
+            ))
+        )),
+        "origin stream must see the injection delivery state"
+    );
+    let messages = store
+        .load_current_messages(&ConversationId::new("conversation-a"))
+        .await
+        .unwrap();
+    let injected = messages
+        .iter()
+        .filter(|message| message.runtime_event_id.as_deref() == Some("inject-context:injection-a"))
+        .count();
+    assert_eq!(injected, 1, "follow-up must be committed exactly once");
+
+    // Let the background turn finish and acknowledge its checkpoint Blobs.
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    loop {
+        match background.try_next(Duration::from_millis(30)).await {
+            Some(Frame::End(payload)) => {
+                let end: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(end, serde_json::json!({}));
+                break;
+            }
+            Some(Frame::Message(_)) | None => {}
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background turn did not finish after the follow-up"
+        );
+    }
 }

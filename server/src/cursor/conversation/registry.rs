@@ -9,7 +9,9 @@ use std::{
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::{
-    cursor::{prompting::PromptCompiler, transport::TransportHandle},
+    cursor::{
+        prompting::PromptCompiler, protocol::proto::agent::v1 as pb, transport::TransportHandle,
+    },
     model::{ConversationId, ModelSpec, RunId, SubagentKind, SubagentModelOverride},
     provider::Provider,
     run::{CommandResult, RunHandle},
@@ -60,6 +62,40 @@ const REQUEST_CONVERSATION_CAPACITY: usize = 1024;
 pub(crate) struct RequestModelSnapshot {
     pub model: ModelSpec,
     pub subagent_overrides: Vec<(SubagentKind, SubagentModelOverride)>,
+}
+
+/// How many conversations keep a sanitized copy of their last prepared
+/// request. A follow-up that arrives after the previous run is gone can start
+/// a new generation from this template instead of being dropped.
+const CONVERSATION_REQUEST_CAPACITY: usize = 128;
+
+struct ConversationRequests {
+    requests: HashMap<ConversationId, pb::AgentRunRequest>,
+    order: VecDeque<ConversationId>,
+}
+
+impl ConversationRequests {
+    fn new() -> Self {
+        Self {
+            requests: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn remember(&mut self, conversation_id: &ConversationId, request: pb::AgentRunRequest) {
+        if !self.requests.contains_key(conversation_id) {
+            self.order.push_back(conversation_id.clone());
+        }
+        self.requests.insert(conversation_id.clone(), request);
+        while self.requests.len() > CONVERSATION_REQUEST_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if &oldest != conversation_id {
+                self.requests.remove(&oldest);
+            }
+        }
+    }
 }
 
 struct RequestModels {
@@ -145,6 +181,8 @@ struct RegistryInner {
     /// previous request already finished); this mapping lets the runtime find
     /// the conversation's current owner instead of dropping the action.
     request_conversations: Mutex<RequestConversations>,
+    /// Conversation id -> sanitized copy of the last prepared RunRequest.
+    conversation_requests: Mutex<ConversationRequests>,
     changed: Notify,
     pub dependencies: ConversationDependencies,
 }
@@ -174,6 +212,7 @@ impl ConversationRegistry {
                 background_completions: Mutex::new(HashMap::new()),
                 request_models: Mutex::new(RequestModels::new()),
                 request_conversations: Mutex::new(RequestConversations::new()),
+                conversation_requests: Mutex::new(ConversationRequests::new()),
                 changed: Notify::new(),
                 dependencies: ConversationDependencies {
                     store,
@@ -330,6 +369,43 @@ impl ConversationRegistry {
             .map(ConversationId::new)
     }
 
+    /// Keeps a sanitized copy (no conversation state, no prefetched blobs) of
+    /// the last prepared request for a conversation so a follow-up action that
+    /// arrives after the previous run is gone can still start a generation.
+    pub(crate) async fn remember_conversation_request(
+        &self,
+        conversation_id: &ConversationId,
+        request: pb::AgentRunRequest,
+    ) {
+        self.inner
+            .conversation_requests
+            .lock()
+            .await
+            .remember(conversation_id, request);
+    }
+
+    pub(crate) async fn conversation_request(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Option<pb::AgentRunRequest> {
+        self.inner
+            .conversation_requests
+            .lock()
+            .await
+            .requests
+            .get(conversation_id)
+            .cloned()
+    }
+
+    pub(crate) async fn has_pending(&self, conversation_id: &ConversationId) -> bool {
+        self.inner
+            .pending
+            .lock()
+            .await
+            .get(conversation_id)
+            .is_some_and(|pending| !pending.is_empty())
+    }
+
     pub(crate) async fn active_transport(
         &self,
         conversation_id: &ConversationId,
@@ -441,7 +517,7 @@ impl ConversationRegistry {
             MessageDelivery::BreakMessages => {
                 active
                     .handle
-                    .break_messages(compiled.event_id, compiled.messages)
+                    .break_messages(compiled.event_id, compiled.messages, compiled.interrupted)
                     .await
             }
         };

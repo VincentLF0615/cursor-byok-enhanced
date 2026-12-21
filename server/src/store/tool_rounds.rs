@@ -38,7 +38,75 @@ pub struct ToolCommit {
     pub settled: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingCallRecord {
+    pub call_id: String,
+    /// A committed result exists for this call in some round of the
+    /// conversation (the round settled).
+    pub completed: bool,
+    pub result_content: Option<String>,
+    pub result_is_error: bool,
+    /// Status of the run that owned the newest round mentioning this call.
+    pub run_status: String,
+    pub run_head_checkpoint_id: CheckpointId,
+}
+
 impl Store {
+    /// Looks up tool-round call records for `call_ids` in a conversation.
+    /// The resume guard uses this to decide whether a pending tool call was
+    /// already dispatched (and possibly settled) by an earlier run while the
+    /// client still reports it in `conversation_state.pending_tool_calls`.
+    pub async fn pending_call_records(
+        &self,
+        conversation_id: &ConversationId,
+        call_ids: &[String],
+    ) -> Result<Vec<PendingCallRecord>> {
+        if call_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; call_ids.len()].join(",");
+        let sql = format!(
+            "SELECT c.call_id, c.status, c.result_content, c.result_is_error,
+                    s.status, s.head_checkpoint_id
+             FROM tool_round_calls c
+             JOIN tool_rounds r ON r.round_id = c.round_id
+             JOIN runs s ON s.run_id = r.run_id
+             WHERE s.conversation_id = ? AND c.call_id IN ({placeholders})
+             ORDER BY r.created_at_ms DESC, c.call_index ASC"
+        );
+        let mut query = sqlx::query(&sql).bind(conversation_id.as_str());
+        for call_id in call_ids {
+            query = query.bind(call_id.as_str());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut records: Vec<PendingCallRecord> = Vec::new();
+        for row in rows {
+            let call_id: String = row.get(0);
+            let completed = row.get::<&str, _>(1) == "completed";
+            let content: Option<String> = row.get(2);
+            let is_error: Option<bool> = row.get(3);
+            let run_status: String = row.get(4);
+            let head_checkpoint_id = CheckpointId(row.get(5));
+            let candidate = PendingCallRecord {
+                call_id: call_id.clone(),
+                completed,
+                result_content: content,
+                result_is_error: is_error.unwrap_or(false),
+                run_status: run_status.clone(),
+                run_head_checkpoint_id: head_checkpoint_id,
+            };
+            match records.iter_mut().find(|record| record.call_id == call_id) {
+                // Rows arrive newest-round-first: a completed result from any
+                // round wins over a stale pending duplicate, otherwise the
+                // newest row is kept.
+                Some(existing) if !existing.completed && completed => *existing = candidate,
+                Some(_) => {}
+                None => records.push(candidate),
+            }
+        }
+        Ok(records)
+    }
+
     pub async fn create_tool_round(
         &self,
         round_id: &ToolRoundId,

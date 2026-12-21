@@ -144,7 +144,7 @@ async fn break_messages_emits_one_cycle_boundary_before_the_runtime_commit() {
         let handle = handle.clone();
         async move {
             handle
-                .break_messages("cycle-boundary-event".into(), vec![message])
+                .break_messages("cycle-boundary-event".into(), vec![message], Vec::new())
                 .await
         }
     });
@@ -1358,7 +1358,10 @@ async fn stale_context_injection_is_rejected_without_failing_the_active_run() {
     }
 
     assert!(released, "stale injection was not rejected");
-    assert_eq!(rejection_count, 1);
+    // A rejected injection must not consume its injection id: the client may
+    // retry the same id after correcting expected_run_id, and that retry has
+    // to be evaluated instead of being silently deduplicated away.
+    assert_eq!(rejection_count, 2);
     assert_eq!(provider.requests().len(), 1);
 }
 

@@ -135,6 +135,14 @@ pub enum RunEvent {
         round_id: ToolRoundId,
         calls: Vec<ToolCall>,
     },
+    /// A replayed (resumed) tool round timed out waiting for client results.
+    /// The output must mark the in-flight executions interrupted and abort
+    /// them, so a late result is discarded instead of failing the next model
+    /// cycle.
+    ToolRoundTimedOut {
+        round_id: ToolRoundId,
+        tool_call_ids: Vec<String>,
+    },
     MessagesCommitted(MessagesCommitted),
     Ended(RunOutcome),
 }

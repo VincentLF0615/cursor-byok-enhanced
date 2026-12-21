@@ -323,6 +323,14 @@ async fn feed_local(
                 .get("user_message_id")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(""),
+            interrupted_resolutions = metadata
+                .get("interrupted_resolutions")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            resolution_tool_call_ids = metadata
+                .get("resolution_tool_call_ids")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
             request_run_id = metadata
                 .get("request_run_id")
                 .and_then(serde_json::Value::as_str)

@@ -99,11 +99,24 @@ impl DecodedAppend {
             if let agent::agent_client_message::Message::ConversationAction(action) = message {
                 let (action_type, injection_id, expected_run_id, user_message_id) =
                     conversation_action_trace(action);
+                let (interrupted_resolutions, resolution_tool_call_ids) = action
+                    .action
+                    .as_ref()
+                    .map(interrupted_resolution_summary)
+                    .unwrap_or((0, String::new()));
                 if let Some(object) = metadata.as_object_mut() {
                     object.insert("action_type".into(), action_type.into());
                     object.insert("injection_id".into(), injection_id.into());
                     object.insert("expected_run_id".into(), expected_run_id.into());
                     object.insert("user_message_id".into(), user_message_id.into());
+                    object.insert(
+                        "interrupted_resolutions".into(),
+                        interrupted_resolutions.into(),
+                    );
+                    object.insert(
+                        "resolution_tool_call_ids".into(),
+                        resolution_tool_call_ids.into(),
+                    );
                 }
             }
             return metadata;
@@ -133,6 +146,12 @@ impl DecodedAppend {
             .and_then(|action| action.action.as_ref())
             .map(conversation_action_ids)
             .unwrap_or(("none", "", "", ""));
+        let (interrupted_resolutions, resolution_tool_call_ids) = request
+            .action
+            .as_ref()
+            .and_then(|action| action.action.as_ref())
+            .map(interrupted_resolution_summary)
+            .unwrap_or((0, String::new()));
         let state = request.conversation_state.as_ref();
         serde_json::json!({
             "append_seqno": seqno,
@@ -144,6 +163,8 @@ impl DecodedAppend {
             "injection_id": injection_id,
             "expected_run_id": expected_run_id,
             "user_message_id": user_message_id,
+            "interrupted_resolutions": interrupted_resolutions,
+            "resolution_tool_call_ids": resolution_tool_call_ids,
             "conversation_history_messages": history_messages,
             "conversation_history_images": history_images,
             "root_message_count": state.map_or(0, |state| state.root_prompt_messages_json.len()),
@@ -152,6 +173,31 @@ impl DecodedAppend {
             "prefetched_blob_count": request.pre_fetched_blobs.len(),
         })
     }
+}
+
+/// Number and tool call ids of client-resolved interrupted pending calls on a
+/// `CancelAction` / `UserMessageAction` (ids only, never result bodies).
+fn interrupted_resolution_summary(action: &agent::conversation_action::Action) -> (usize, String) {
+    use agent::conversation_action::Action;
+    let resolutions = match action {
+        Action::CancelAction(action) => action.interrupted_pending_tool_call_resolutions.as_ref(),
+        Action::UserMessageAction(action) => {
+            action.interrupted_pending_tool_call_resolutions.as_ref()
+        }
+        _ => None,
+    };
+    let Some(resolutions) = resolutions else {
+        return (0, String::new());
+    };
+    (
+        resolutions.resolutions.len(),
+        resolutions
+            .resolutions
+            .iter()
+            .map(|resolution| resolution.tool_call_id.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+    )
 }
 
 fn conversation_action_trace(

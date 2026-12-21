@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.48`，发布标签 `engine-0.2.48`
+- 当前引擎版本：`0.2.49`，发布标签 `engine-0.2.49`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.48 -m "cursor-byok-enhanced engine 0.2.48"
+git tag -a engine-0.2.49 -m "cursor-byok-enhanced engine 0.2.49"
 git push origin main
-git push origin engine-0.2.48
+git push origin engine-0.2.49
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.48
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.48 --depth 1 \
+git clone --branch engine-0.2.49 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.49` | `0.3.2` | 取消结清 pending 工具轮与客户端 interrupted resolutions（ShellResult/TaskResult）；Resume 不重放有副作用/已派发调用并优先使用 store 结清结果与 head，只读调用可重放（看门狗 120 秒超时结清 + abort + 迟到结果丢弃）；用户消息/注入/后台完成在 prepare/finalizing 不丢（请求模板回退、ForwardAction Start、pending auto-start、拒绝不占去重名额、execution run id 别名）；诊断字段与日志补齐、`CURSOR_BRIDGE_LOG_FILTER`；轻量模式命名共享内存库 + 锚点连接修复连接重建丢 schema（issue #45/#46/#47） |
 | `0.2.48` | `0.3.1` | 修复多工具调用工具轮竞态：`settled tool round has no completion barrier`（输出处理器改用本次提交的 barrier 判定 settled，不再读取过期实时快照）；轻量模式日志过滤器从 off 调整为 error 仅保留错误日志 |
 | `0.2.47` | `0.3.0` | 轻量模式真正轻量化：关闭 tracing 与迁移诊断、CallRecorder 仅保留 start/usage/finish 最小记录、禁用 Cursor trace、单连接内存 SQLite（消除 shared-cache `SQLITE_LOCKED`）；请求体单次序列化、遥测写入失败降级不中断对话、trace 关闭零开销、`llm_calls` 会话索引迁移 |
 | `0.2.46` | `0.2.99` | RunRequest 动作显式分类（InjectContext / StartPlan / SubscriptionNotification 成为新 turn，Cancel 走 runtime 取消，未支持动作显式报错，仅 Resume/无动作/GoalContinuation 重放 pending tool round）；取消按 request id 别名跨 transport 路由与全链路日志；迟到工具结果忽略；无正文诊断日志（接收/排队/模型上下文/工具派发）（issue #45 / #46 / #47） |

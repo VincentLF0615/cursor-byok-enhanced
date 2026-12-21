@@ -164,3 +164,10 @@ pub(crate) fn edit_failure(pending: PendingExec, error: String) -> Result<ToolCo
         pb::tool_call::Tool::EditToolCall(tool),
     ))
 }
+
+/// Model-visible text for a `ShellResult` the client attached to an interrupted
+/// pending tool call. Uses the same rendering as a normal Shell completion so
+/// the replayed history reads exactly like any other shell result.
+pub(crate) fn shell_result(result: &pb::ShellResult) -> Result<(String, bool)> {
+    output::shell(result)
+}

@@ -516,6 +516,33 @@ fn current_turn_step_count(messages: &[CanonicalMessage]) -> usize {
         .sum()
 }
 
+/// Model-visible text for a client-provided interrupted pending tool result
+/// (Cursor `InterruptedPendingToolCallResolution`). Shell results reuse the
+/// regular completion rendering; subagent results expose their suffix/error.
+pub(crate) fn interrupted_resolution_text(
+    resolution: &pb::interrupted_pending_tool_call_resolution::Resolution,
+) -> (String, bool) {
+    use pb::interrupted_pending_tool_call_resolution::Resolution;
+    match resolution {
+        Resolution::ShellResult(result) => tool_call_result::shell_result(result)
+            .unwrap_or_else(|error| (format!("Shell result could not be decoded: {error}"), true)),
+        Resolution::TaskResult(result) => match result.result.as_ref() {
+            Some(pb::task_result::Result::Success(success)) => (
+                success
+                    .result_suffix
+                    .clone()
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| {
+                        "Subagent task was interrupted before it returned a final message.".into()
+                    }),
+                false,
+            ),
+            Some(pb::task_result::Result::Error(error)) => (error.error.clone(), true),
+            None => ("Subagent task returned no result.".into(), true),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
