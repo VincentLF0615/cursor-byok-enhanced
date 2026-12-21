@@ -1423,3 +1423,369 @@ async fn background_completion_turn_accepts_cross_transport_follow_up_injection(
         );
     }
 }
+
+async fn seed_tool_call_for_run(store: &Store, conversation_id: &str, run_id: &str, call_id: &str) {
+    let checkpoint = store
+        .ensure_conversation(&ConversationId::new(conversation_id))
+        .await
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let round_id = format!("{run_id}:round:1");
+    sqlx::query(
+        "INSERT INTO tool_rounds
+         (round_id, run_id, base_checkpoint_id, assistant_json, status, version,
+          next_completion_seq, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, '{}', 'pending', 0, 0, ?, ?)",
+    )
+    .bind(&round_id)
+    .bind(run_id)
+    .bind(checkpoint.0)
+    .bind(now)
+    .bind(now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tool_round_calls
+         (round_id, call_index, call_id, model_call_id, name, arguments_json, status)
+         VALUES (?, 0, ?, 'model-call-1', 'Shell', '{}', 'pending')",
+    )
+    .bind(&round_id)
+    .bind(call_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+}
+
+async fn seed_tool_call_origin(
+    store: &Store,
+    conversation_id: &str,
+    run_id: &str,
+    status: &str,
+    call_id: &str,
+) {
+    let checkpoint = store
+        .ensure_conversation(&ConversationId::new(conversation_id))
+        .await
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    sqlx::query(
+        "INSERT INTO runs
+         (run_id, cursor_request_id, conversation_id, base_checkpoint_id, head_checkpoint_id,
+          parent_run_id, parent_tool_call_id, run_kind, subagent_kind, status,
+          created_at_ms, updated_at_ms)
+         VALUES (?, NULL, ?, ?, ?, NULL, NULL, 'root', NULL, ?, ?, ?)",
+    )
+    .bind(run_id)
+    .bind(conversation_id)
+    .bind(checkpoint.0)
+    .bind(checkpoint.0)
+    .bind(status)
+    .bind(now)
+    .bind(now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    seed_tool_call_for_run(store, conversation_id, run_id, call_id).await;
+}
+
+fn background_shell_completion_request(
+    conversation_id: &str,
+    run_id: &str,
+    tool_call_id: &str,
+) -> pb::AgentClientMessage {
+    run_request(
+        conversation_id,
+        run_id,
+        pb::conversation_action::Action::BackgroundTaskCompletionAction(
+            pb::BackgroundTaskCompletionAction {
+                completions: vec![pb::BackgroundTaskCompletion {
+                    task_id: "bg-task-1".into(),
+                    kind: pb::BackgroundTaskKind::Shell as i32,
+                    status: pb::BackgroundTaskStatus::Success as i32,
+                    title: "sleep".into(),
+                    reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
+                    tool_call_id: Some(tool_call_id.into()),
+                    ..Default::default()
+                }],
+            },
+        ),
+        Some(pb::ConversationStateStructure {
+            mode: Some(pb::AgentMode::Agent as i32),
+            ..Default::default()
+        }),
+    )
+}
+
+async fn collect_until_end(session: &mut Session) -> (String, bool, bool) {
+    let mut turn_ended = false;
+    let mut exec_seen = false;
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stream did not end in time"
+        );
+        match session.try_next(Duration::from_millis(50)).await {
+            Some(Frame::End(payload)) => return (payload, turn_ended, exec_seen),
+            Some(Frame::Message(message)) => match &message.message {
+                Some(pb::agent_server_message::Message::InteractionUpdate(update))
+                    if matches!(
+                        update.message,
+                        Some(pb::interaction_update::Message::TurnEnded(_))
+                    ) =>
+                {
+                    turn_ended = true;
+                }
+                Some(pb::agent_server_message::Message::ExecServerMessage(exec))
+                    if !matches!(
+                        exec.message,
+                        Some(pb::exec_server_message::Message::RequestContextArgs(_))
+                    ) =>
+                {
+                    exec_seen = true;
+                }
+                _ => {}
+            },
+            None => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_background_completion_from_cancelled_generation_is_consumed_without_model_turn() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_pending();
+    let registry = prompt_registry(store.clone(), provider.clone());
+
+    let mut active = Session::open(&registry, "active-run").await;
+    active
+        .send(run_request(
+            "conversation-gate",
+            "client-run-a",
+            user_message_action("build the thing", "user-a"),
+            None,
+        ))
+        .await;
+    let mut collected = Vec::new();
+    pump_until(
+        &mut active,
+        &store,
+        |_| provider.requests().len() == 1,
+        &mut collected,
+    )
+    .await;
+    let run_id: String = sqlx::query_scalar(
+        "SELECT run_id FROM runs
+         WHERE cursor_request_id = 'active-run' AND conversation_id = 'conversation-gate'
+         ORDER BY created_at_ms DESC LIMIT 1",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    seed_tool_call_for_run(&store, "conversation-gate", &run_id, "shell-bg-stale").await;
+
+    let mut cancel = Session::open(&registry, "cancel-request").await;
+    cancel
+        .send(run_request(
+            "conversation-gate",
+            "client-run-a",
+            pb::conversation_action::Action::CancelAction(pb::CancelAction::default()),
+            None,
+        ))
+        .await;
+    let cancel_end = cancel.next_end().await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&cancel_end).unwrap(),
+        serde_json::json!({})
+    );
+    wait_for_run_status(&store, "active-run", "cancelled").await;
+    let active_end = active.next_end().await;
+    let active_end: serde_json::Value = serde_json::from_str(&active_end).unwrap();
+    assert_eq!(active_end["error"]["code"], "canceled");
+    assert_eq!(provider.requests().len(), 1);
+
+    let invalidated: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalidated_generations WHERE run_id = ?)")
+            .bind(&run_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(
+        invalidated,
+        "cancel must persist the invalidated generation marker"
+    );
+
+    let mut stale = Session::open(&registry, "stale-completion-b").await;
+    stale
+        .send(background_shell_completion_request(
+            "conversation-gate",
+            "client-completion-b",
+            "shell-bg-stale",
+        ))
+        .await;
+    let (payload, turn_ended, exec_seen) = collect_until_end(&mut stale).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+        serde_json::json!({})
+    );
+    assert!(
+        turn_ended,
+        "stale completion must end with an empty turn end"
+    );
+    assert!(!exec_seen, "stale completion must not dispatch any tool");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "stale completion must not start a model turn"
+    );
+    let completion_runs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runs WHERE cursor_request_id = 'stale-completion-b'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(completion_runs, 0, "stale completion must not claim a run");
+    let messages = store
+        .load_current_messages(&ConversationId::new("conversation-gate"))
+        .await
+        .unwrap();
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.runtime_event_id.as_deref()
+                != Some(
+                    "background-completed:BACKGROUND_TASK_KIND_SHELL:bg-task-1:shell-bg-stale"
+                )),
+        "stale completion must not enter conversation history"
+    );
+
+    // A resend of the consumed notification is acknowledged as a duplicate
+    // without another model call or tool dispatch.
+    let mut resend = Session::open(&registry, "stale-completion-b2").await;
+    resend
+        .send(background_shell_completion_request(
+            "conversation-gate",
+            "client-completion-b2",
+            "shell-bg-stale",
+        ))
+        .await;
+    let (payload, _turn_ended, exec_seen) = collect_until_end(&mut resend).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+        serde_json::json!({})
+    );
+    assert!(!exec_seen);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn progress_only_background_completion_is_acknowledged_without_model_turn() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    let registry = prompt_registry(store.clone(), provider.clone());
+
+    let mut progress = Session::open(&registry, "progress-completion").await;
+    progress
+        .send(run_request(
+            "conversation-progress",
+            "client-progress",
+            pb::conversation_action::Action::BackgroundTaskCompletionAction(
+                pb::BackgroundTaskCompletionAction {
+                    completions: vec![pb::BackgroundTaskCompletion {
+                        task_id: "progress-task".into(),
+                        kind: pb::BackgroundTaskKind::Shell as i32,
+                        status: pb::BackgroundTaskStatus::Success as i32,
+                        title: "working".into(),
+                        reason: pb::BackgroundTaskCompletionReason::TaskProgress as i32,
+                        tool_call_id: Some("progress-call".into()),
+                        ..Default::default()
+                    }],
+                },
+            ),
+            Some(pb::ConversationStateStructure {
+                mode: Some(pb::AgentMode::Agent as i32),
+                ..Default::default()
+            }),
+        ))
+        .await;
+    let (payload, turn_ended, exec_seen) = collect_until_end(&mut progress).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+        serde_json::json!({})
+    );
+    assert!(turn_ended);
+    assert!(!exec_seen);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        provider.requests().is_empty(),
+        "progress-only completion must not start a model turn"
+    );
+    let runs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runs WHERE cursor_request_id = 'progress-completion'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(runs, 0);
+}
+
+#[tokio::test]
+async fn background_completion_from_completed_generation_still_wakes_the_model() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(stop_response("valid-wake", "noted"));
+    let registry = prompt_registry(store.clone(), provider.clone());
+    seed_tool_call_origin(
+        &store,
+        "conversation-valid",
+        "completed-run-1",
+        "completed",
+        "shell-valid",
+    )
+    .await;
+
+    let mut completion = Session::open(&registry, "valid-completion").await;
+    completion
+        .send(background_shell_completion_request(
+            "conversation-valid",
+            "client-completion-valid",
+            "shell-valid",
+        ))
+        .await;
+    let mut collected = Vec::new();
+    pump_until(
+        &mut completion,
+        &store,
+        |_| provider.requests().len() == 1,
+        &mut collected,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    while run_status(&store, "valid-completion").await.as_deref() != Some("completed") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "valid completion run did not complete"
+        );
+        if let Some(Frame::Message(message)) = completion.try_next(Duration::from_millis(30)).await
+        {
+            collected.push(*message);
+        }
+    }
+    assert_eq!(provider.requests().len(), 1);
+    let history = history_text(&provider, 0);
+    assert!(
+        history.contains("system_notification") && history.contains("kind: shell"),
+        "valid background completion must wake the model with the notification: {history}"
+    );
+}

@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.50`，发布标签 `engine-0.2.50`
+- 当前引擎版本：`0.2.51`，发布标签 `engine-0.2.51`
 
 ## 二、独立使用与发布
 
@@ -58,9 +58,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.50 -m "cursor-byok-enhanced engine 0.2.50"
+git tag -a engine-0.2.51 -m "cursor-byok-enhanced engine 0.2.51"
 git push origin main
-git push origin engine-0.2.50
+git push origin engine-0.2.51
 ```
 
 ### 3. 升级下游插件
@@ -80,7 +80,7 @@ git push origin engine-0.2.50
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.50 --depth 1 \
+git clone --branch engine-0.2.51 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.51` | `0.3.6` | issue #45：失效代（被取消/被新 generation 取代）后台完成通知门禁——`CancelAction`/同 transport 替换/`activate` 抢占时登记失效 run（内存 + `invalidated_generations` 表持久化），按 `tool_call_id` 经 `tool_round_calls → tool_rounds → runs` 回查发起代；按项判定 valid/stale/progress-only/duplicate/unknown-origin 并过滤，消费与执行分离，全失效批次以空 `TurnEndedUpdate` + 正常结束流 ack 不启动模型；补齐无/有 parent headers、活跃流 `ConversationAction`、内部 `WakeBackgroundCompletion`、`pending` 队列与 early dedup 并发 claim、prepare 后/activate 前二次校验（`generation_gate`）；新增 HTTP/2 流级 opened/closed、`background completion item verdict/evaluated`、`generation invalidated for background completions`、`model context prepared` 的 `simulated_messages`/`user_message_ids` 等诊断日志 |
 | `0.2.50` | `0.3.5` | issue #50：`WriteGitCommitMessage` 直连不再复用 Tab 设置误发到 `tab.leokun.cn`（525），改为按原始上游转发，转发日志记录 `upstream_host`；issue #48：历史 root 消息图片解码兼容 Cursor 客户端 `{"__type":"Uint8Array","hex"}`、data URL、旧 base64、`data` 字段，工具结果 `experimental_content` 图片解析到 `provider_parts` 并随消息持久化/写回；prepare 阶段结构化诊断（消息序号/part/编码类型/查找结果/超时）；缺失 Blob 重试一次；历史附件不可恢复返回 `failed_precondition`（当前轮保留 `invalid_argument`） |
 | `0.2.49` | `0.3.2` | 取消结清 pending 工具轮与客户端 interrupted resolutions（ShellResult/TaskResult）；Resume 不重放有副作用/已派发调用并优先使用 store 结清结果与 head，只读调用可重放（看门狗 120 秒超时结清 + abort + 迟到结果丢弃）；用户消息/注入/后台完成在 prepare/finalizing 不丢（请求模板回退、ForwardAction Start、pending auto-start、拒绝不占去重名额、execution run id 别名）；诊断字段与日志补齐、`CURSOR_BRIDGE_LOG_FILTER`；轻量模式命名共享内存库 + 锚点连接修复连接重建丢 schema（issue #45/#46/#47） |
 | `0.2.48` | `0.3.1` | 修复多工具调用工具轮竞态：`settled tool round has no completion barrier`（输出处理器改用本次提交的 barrier 判定 settled，不再读取过期实时快照）；轻量模式日志过滤器从 off 调整为 error 仅保留错误日志 |

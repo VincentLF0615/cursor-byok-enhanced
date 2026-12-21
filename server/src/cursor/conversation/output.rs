@@ -1001,6 +1001,7 @@ impl ConversationOutput {
             message,
             interrupted,
             origin,
+            Vec::new(),
             InjectionState {
                 active_round,
                 active_tool_calls,
@@ -1023,6 +1024,35 @@ impl ConversationOutput {
         interrupted_rounds: &mut HashSet<ToolRoundId>,
         interrupted_tool_calls: &mut HashSet<String>,
     ) -> Result<()> {
+        // Final lineage gate: the runtime filters completions before starting
+        // a run, but a forwarded or replayed action can also reach an active
+        // output. Stale notifications are consumed without touching the
+        // conversation.
+        let conversation_id = self.context.exec.conversation_id.clone();
+        let plan = self
+            .registry
+            .evaluate_background_completion(
+                self.handle.request_id(),
+                &conversation_id,
+                Some(conversation_id.as_str()),
+                &action,
+            )
+            .await;
+        self.registry
+            .consume_background_completions(&conversation_id, &plan.stale_ids)
+            .await;
+        let Some(action) = plan.action else {
+            tracing::info!(
+                request_id = self.handle.request_id(),
+                origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or(""),
+                conversation_id = %conversation_id,
+                stale = plan.stale_ids.len(),
+                duplicate = plan.duplicate_ids.len(),
+                progress_only = plan.progress_count,
+                "stale background completion skipped without execution"
+            );
+            return Ok(());
+        };
         // The completion may also arrive on an active stream, where no new
         // RunRequest is prepared; persist the finished subagent state here so
         // the next checkpoint does not keep reporting it as backgrounded.
@@ -1035,12 +1065,17 @@ impl ConversationOutput {
             |tool_call_id| self.checkpoint.subagent_id_for_tool_call(tool_call_id),
         )
         .await?;
+        let finished_ids: Vec<String> = finished_tool_call_ids(&action)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         self.queue_injection(
             format!("background-completion:{event_id}"),
             Some(user_message),
             message,
             Vec::new(),
             origin,
+            finished_ids.clone(),
             InjectionState {
                 active_round,
                 active_tool_calls,
@@ -1053,8 +1088,7 @@ impl ConversationOutput {
         // The completion is now queued for the conversation. Only from this
         // point on may a resend be treated as a duplicate: a rejected batch
         // must never consume a deduplication slot.
-        let conversation_id = self.context.exec.conversation_id.clone();
-        for tool_call_id in finished_tool_call_ids(&action) {
+        for tool_call_id in &finished_ids {
             self.registry
                 .mark_background_completion(&conversation_id, tool_call_id)
                 .await;
@@ -1117,6 +1151,7 @@ impl ConversationOutput {
             message,
             Vec::new(),
             origin,
+            Vec::new(),
             InjectionState {
                 active_round,
                 active_tool_calls,
@@ -1136,6 +1171,7 @@ impl ConversationOutput {
         message: crate::model::CanonicalMessage,
         interrupted: Vec<crate::run::InterruptedToolResult>,
         origin: Option<&TransportHandle>,
+        background_completion_tool_call_ids: Vec<String>,
         state: InjectionState<'_>,
     ) -> Result<()> {
         let delivery_batch_id = injection_id.clone();
@@ -1188,6 +1224,7 @@ impl ConversationOutput {
                         messages: vec![message],
                         delivery: MessageDelivery::BreakMessages,
                         interrupted,
+                        background_completion_tool_call_ids,
                     },
                 )
                 .await;

@@ -55,6 +55,16 @@ pub async fn handle(
     // and announce the codec in Connect-Content-Encoding.
     let compression = header_text(&headers, "connect-content-encoding")
         .or_else(|| header_text(&headers, "content-encoding"));
+    tracing::info!(
+        request_id,
+        conversation_hint = header_text(&headers, "x-conversation-id")
+            .as_deref()
+            .unwrap_or(""),
+        has_parent_request_id = headers.contains_key("x-parent-request-id"),
+        has_parent_tool_call_id = headers.contains_key("x-parent-agent-tool-call-id"),
+        has_root_parent_request_id = headers.contains_key("x-root-parent-request-id"),
+        "agent run stream opened"
+    );
     // Every byte read from the body so far, plus a parse buffer with the same
     // bytes. The raw prefix is needed to rebuild an upstream request; the parse
     // buffer yields complete Connect envelopes without blocking on short reads.
@@ -163,12 +173,21 @@ pub async fn handle(
     }
     let trace = registry.trace(&request_id);
     trace.resume();
+    let initial_frames = messages.len();
     let mut keep_reading = true;
     for payload in messages {
         if !keep_reading {
             break;
         }
         keep_reading = feed_local(&registry, &headers, &request_id, payload, &trace).await;
+    }
+    if !keep_reading {
+        tracing::info!(
+            request_id,
+            reason = "feed_stopped",
+            frames = initial_frames,
+            "agent run stream closed"
+        );
     }
     if keep_reading {
         let registry_task = registry.clone();
@@ -178,9 +197,16 @@ pub async fn handle(
         tokio::spawn(async move {
             let mut body = body;
             let mut pending = pending;
+            let mut frames = initial_frames;
             loop {
                 while let Some((flags, payload)) = connect::take_frame(&mut pending) {
                     if flags & END_STREAM_FLAG != 0 {
+                        tracing::info!(
+                            request_id = %request_id_task,
+                            reason = "end_stream",
+                            frames,
+                            "agent run stream closed"
+                        );
                         return;
                     }
                     let payload = match connect::unpack_payload(
@@ -208,8 +234,15 @@ pub async fn handle(
                     )
                     .await
                     {
+                        tracing::info!(
+                            request_id = %request_id_task,
+                            reason = "feed_stopped",
+                            frames,
+                            "agent run stream closed"
+                        );
                         return;
                     }
+                    frames += 1;
                 }
                 match body.frame().await {
                     Some(Ok(frame)) => {
@@ -219,9 +252,23 @@ pub async fn handle(
                     }
                     Some(Err(error)) => {
                         tracing::warn!(%error, request_id = %request_id_task, "agent run request body failed");
+                        tracing::info!(
+                            request_id = %request_id_task,
+                            reason = "body_error",
+                            frames,
+                            "agent run stream closed"
+                        );
                         return;
                     }
-                    None => return,
+                    None => {
+                        tracing::info!(
+                            request_id = %request_id_task,
+                            reason = "body_end",
+                            frames,
+                            "agent run stream closed"
+                        );
+                        return;
+                    }
                 }
             }
         });
@@ -348,6 +395,12 @@ async fn feed_local(
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0),
             "agent run stream message received"
+        );
+    } else if message_type != "exec_client_message" {
+        tracing::info!(
+            %request_id,
+            message_type,
+            "agent run stream frame received"
         );
     }
     match route_local_append(registry, headers, decoded, trace, &payload, &metadata).await {

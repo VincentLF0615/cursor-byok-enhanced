@@ -253,6 +253,37 @@ impl Store {
         tx.commit().await?;
         Ok(released)
     }
+
+    /// Records that `run_id` was cancelled or superseded so background task
+    /// completions originating from it must not start another model turn. The
+    /// in-memory registry already holds the same marker; this survives an
+    /// engine restart between the cancel and the late completion.
+    pub async fn mark_generation_invalidated(&self, run_id: &RunId, reason: &str) -> Result<()> {
+        let _write = self.writes.lock().await;
+        sqlx::query(
+            "INSERT INTO invalidated_generations (run_id, reason, invalidated_at_ms)
+             VALUES (?, ?, ?)
+             ON CONFLICT(run_id) DO UPDATE SET
+                 reason = excluded.reason,
+                 invalidated_at_ms = excluded.invalidated_at_ms",
+        )
+        .bind(run_id.as_str())
+        .bind(reason)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn is_generation_invalidated(&self, run_id: &RunId) -> Result<bool> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM invalidated_generations WHERE run_id = ?)",
+        )
+        .bind(run_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
 }
 
 fn run_kind_columns(kind: &RunKind) -> (Option<&str>, Option<&str>, &'static str, Option<String>) {

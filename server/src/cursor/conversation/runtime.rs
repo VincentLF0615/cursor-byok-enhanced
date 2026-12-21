@@ -18,7 +18,7 @@ use crate::{
         },
         transport::{OrderedInbox, TransportHandle},
     },
-    model::ConversationId,
+    model::{ConversationId, RunId},
     run::{CommandResult, RunEngine, RunHandle, RunPhase},
 };
 
@@ -46,6 +46,51 @@ struct RunGeneration {
 }
 
 struct FinishGeneration(CancellationToken);
+
+/// In-flight background completion claims held while a wake-up generation is
+/// being prepared. Unsettled claims are released on drop so a retry can take
+/// over; accepting the completion settles them into the dedup map instead.
+struct CompletionClaims {
+    registry: ConversationRegistry,
+    conversation_id: String,
+    tool_call_ids: Vec<String>,
+    settled: bool,
+}
+
+impl CompletionClaims {
+    fn new(
+        registry: ConversationRegistry,
+        conversation_id: String,
+        tool_call_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            registry,
+            conversation_id,
+            tool_call_ids,
+            settled: false,
+        }
+    }
+
+    fn settle(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for CompletionClaims {
+    fn drop(&mut self) {
+        if self.settled || self.tool_call_ids.is_empty() {
+            return;
+        }
+        let registry = self.registry.clone();
+        let conversation_id = self.conversation_id.clone();
+        let tool_call_ids = std::mem::take(&mut self.tool_call_ids);
+        tokio::spawn(async move {
+            registry
+                .release_background_completions(&conversation_id, &tool_call_ids)
+                .await;
+        });
+    }
+}
 
 struct TransportActorGuard(TransportHandle);
 
@@ -165,6 +210,14 @@ impl ConversationRuntime {
                         super::finish_success(&handle);
                         break;
                     }
+                    TransportCommand::FinishConsumed => {
+                        // Stale / progress-only / duplicate background
+                        // completion: close with an empty turn end so the
+                        // client dequeues without starting a model turn.
+                        let _ = handle.emit(&crate::cursor::protocol::events::turn_ended(None));
+                        super::finish_success(&handle);
+                        break;
+                    }
                     TransportCommand::ForwardAction { action, origin } => {
                         let origin_request_id = origin.request_id().to_owned();
                         match handle_conversation_action(
@@ -206,7 +259,35 @@ impl ConversationRuntime {
                         }
                     }
                     TransportCommand::WakeBackgroundCompletion { action } => {
-                        wake_pending.extend(action.completions);
+                        let conversation = handle.conversation_id().map(ConversationId::new);
+                        let conversation_key = conversation
+                            .as_ref()
+                            .map(ConversationId::as_str)
+                            .unwrap_or_else(|| handle.request_id())
+                            .to_owned();
+                        let plan = registry
+                            .evaluate_background_completion(
+                                handle.request_id(),
+                                &conversation_key,
+                                conversation.as_ref().map(ConversationId::as_str),
+                                &action,
+                            )
+                            .await;
+                        registry
+                            .consume_background_completions(&conversation_key, &plan.stale_ids)
+                            .await;
+                        let Some(filtered) = plan.action else {
+                            tracing::info!(
+                                request_id = handle.request_id(),
+                                conversation_id = %conversation_key,
+                                stale = plan.stale_ids.len(),
+                                duplicate = plan.duplicate_ids.len(),
+                                progress_only = plan.progress_count,
+                                "background completion wake skipped without execution"
+                            );
+                            continue;
+                        };
+                        wake_pending.extend(filtered.completions);
                         if wake_in_progress {
                             // The current wake-up generation is still loading or
                             // running; its RunFinished handler drains the queue.
@@ -1075,6 +1156,34 @@ async fn handle_conversation_action(
             {
                 return ConversationActionOutcome::Handled;
             }
+            let conversation_key = conversation
+                .as_ref()
+                .map(ConversationId::as_str)
+                .unwrap_or_else(|| handle.request_id())
+                .to_owned();
+            let plan = registry
+                .evaluate_background_completion(
+                    handle.request_id(),
+                    &conversation_key,
+                    conversation.as_ref().map(ConversationId::as_str),
+                    &action,
+                )
+                .await;
+            registry
+                .consume_background_completions(&conversation_key, &plan.stale_ids)
+                .await;
+            let Some(action) = plan.action else {
+                tracing::info!(
+                    request_id = handle.request_id(),
+                    origin_request_id = origin.map(|origin| origin.request_id()).unwrap_or(""),
+                    conversation_id = %conversation_key,
+                    stale = plan.stale_ids.len(),
+                    duplicate = plan.duplicate_ids.len(),
+                    progress_only = plan.progress_count,
+                    "background completion consumed without execution"
+                );
+                return ConversationActionOutcome::Handled;
+            };
             let delivered = current.is_some_and(|generation| {
                 generation
                     .runtime_actions
@@ -1088,11 +1197,15 @@ async fn handle_conversation_action(
                 return ConversationActionOutcome::Handled;
             }
             if allow_start {
+                let mut effective_action = conversation_action.clone();
+                effective_action.action = Some(
+                    pb::conversation_action::Action::BackgroundTaskCompletionAction(action.clone()),
+                );
                 if let Some(request) = start_request_for_action(
                     registry,
                     current,
                     conversation.as_ref(),
-                    conversation_action.clone(),
+                    effective_action,
                 )
                 .await
                 {
@@ -1303,6 +1416,14 @@ async fn handle_conversation_action(
                     "cancelling active run on cancel action"
                 );
                 if let Some(run) = run {
+                    registry
+                        .invalidate_generation(
+                            run.run_id(),
+                            "cancel_action",
+                            conversation.as_ref().map(ConversationId::as_str),
+                            Some(handle.request_id()),
+                        )
+                        .await;
                     if resolutions.is_empty() {
                         run.cancel();
                     } else {
@@ -1433,12 +1554,21 @@ async fn start_generation(
 ) {
     let previous_finished = if let Some(previous) = current.take() {
         previous.superseded.cancel();
-        if let Some(run) = previous.run.lock().clone() {
+        let previous_run = previous.run.lock().clone();
+        if let Some(run) = previous_run {
             tracing::info!(
                 request_id = handle.request_id(),
                 previous_run_id = %run.run_id(),
                 "cancelling previous generation on the same transport"
             );
+            registry
+                .invalidate_generation(
+                    run.run_id(),
+                    "superseded_same_transport",
+                    handle.conversation_id(),
+                    Some(handle.request_id()),
+                )
+                .await;
             run.cancel();
         }
         for id in previous.tool_runtime.interrupt_for_run_replacement().await {
@@ -1515,11 +1645,24 @@ fn finish_transport(handle: &TransportHandle, finish: TransportFinish) {
     }
 }
 
+/// Ends a background completion stream whose notification was consumed
+/// without executing: an empty turn end lets the client settle/dequeue the
+/// notification, then the stream closes normally.
+async fn finish_consumed_stream(handle: &TransportHandle, generation: u64) {
+    let _ = handle.emit(&crate::cursor::protocol::events::turn_ended(None));
+    let _ = handle
+        .command(TransportCommand::RunFinished {
+            generation,
+            finish: RunFinish::Transport(TransportFinish::Success),
+        })
+        .await;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_run_request(
     registry: ConversationRegistry,
     handle: TransportHandle,
-    request: pb::AgentRunRequest,
+    mut request: pb::AgentRunRequest,
     dependencies: ConversationDependencies,
     blob_sync: BlobSynchronizer,
     context_sync: RequestContextSynchronizer,
@@ -1547,26 +1690,30 @@ fn spawn_run_request(
             handle.parent().map(|parent| parent.tool_call_id.clone()),
             request.conversation_state.clone(),
         );
-        let mut completion_tool_call_ids = Vec::new();
+        let mut completion_tool_call_ids: Vec<String> = Vec::new();
+        let mut completion_conversation_key = String::new();
+        let mut completion_required_origins: Vec<RunId> = Vec::new();
+        let mut completion_claims: Option<CompletionClaims> = None;
         if let Some(pb::conversation_action::Action::BackgroundTaskCompletionAction(action)) =
             request
                 .action
                 .as_ref()
                 .and_then(|action| action.action.as_ref())
+                .cloned()
         {
-            let tool_call_ids = compile::finished_tool_call_ids(action);
+            let request_conversation = request.conversation_id.clone().filter(|id| !id.is_empty());
+            let dedup_conversation = request_conversation
+                .clone()
+                .unwrap_or_else(|| handle.request_id().to_owned());
+            let tool_call_ids = compile::finished_tool_call_ids(&action);
             // A completion that was already accepted must not prepare another
             // generation. The handler checks this before dispatching, but the
             // same guard here covers wake-ups and any other transport entry.
-            if let Some(conversation_id) = request
-                .conversation_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-            {
-                let mut all_accepted = !tool_call_ids.is_empty();
+            if !tool_call_ids.is_empty() {
+                let mut all_accepted = true;
                 for tool_call_id in &tool_call_ids {
                     if !registry
-                        .background_completion_accepted(conversation_id, tool_call_id)
+                        .background_completion_accepted(&dedup_conversation, tool_call_id)
                         .await
                     {
                         all_accepted = false;
@@ -1576,19 +1723,93 @@ fn spawn_run_request(
                 if all_accepted {
                     tracing::info!(
                         request_id = handle.request_id(),
+                        conversation_id = %dedup_conversation,
                         "duplicate background completion run finished"
                     );
-                    super::finish_success(&handle);
+                    let _ = handle
+                        .command(TransportCommand::RunFinished {
+                            generation: generation.id,
+                            finish: RunFinish::Transport(TransportFinish::Success),
+                        })
+                        .await;
                     return;
                 }
             }
+            let plan = registry
+                .evaluate_background_completion(
+                    handle.request_id(),
+                    &dedup_conversation,
+                    request_conversation.as_deref(),
+                    &action,
+                )
+                .await;
+            registry
+                .consume_background_completions(&dedup_conversation, &plan.stale_ids)
+                .await;
+            let Some(filtered_action) = plan.action.clone() else {
+                tracing::info!(
+                    request_id = handle.request_id(),
+                    conversation_id = %dedup_conversation,
+                    stale = plan.stale_ids.len(),
+                    duplicate = plan.duplicate_ids.len(),
+                    progress_only = plan.progress_count,
+                    unknown_origin = plan.unknown_ids.len(),
+                    "background completion run consumed without execution"
+                );
+                finish_consumed_stream(&handle, generation.id).await;
+                return;
+            };
+            if let Some(pb::conversation_action::Action::BackgroundTaskCompletionAction(slot)) =
+                request
+                    .action
+                    .as_mut()
+                    .and_then(|action| action.action.as_mut())
+            {
+                *slot = filtered_action.clone();
+            }
+            completion_conversation_key = dedup_conversation;
+            completion_tool_call_ids = compile::finished_tool_call_ids(&filtered_action)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            if !completion_tool_call_ids.is_empty() {
+                if !registry
+                    .claim_background_completions(
+                        &completion_conversation_key,
+                        &completion_tool_call_ids,
+                    )
+                    .await
+                {
+                    tracing::info!(
+                        request_id = handle.request_id(),
+                        conversation_id = %completion_conversation_key,
+                        "concurrent duplicate background completion claim rejected"
+                    );
+                    let _ = handle
+                        .command(TransportCommand::RunFinished {
+                            generation: generation.id,
+                            finish: RunFinish::Transport(TransportFinish::Success),
+                        })
+                        .await;
+                    return;
+                }
+                completion_claims = Some(CompletionClaims::new(
+                    registry.clone(),
+                    completion_conversation_key.clone(),
+                    completion_tool_call_ids.clone(),
+                ));
+            }
+            completion_required_origins = plan.required_origins.clone();
             tracing::info!(
                 request_id = handle.request_id(),
-                completions = action.completions.len(),
+                conversation_id = %completion_conversation_key,
+                completions = filtered_action.completions.len(),
+                valid = plan.valid_ids.len(),
+                stale = plan.stale_ids.len(),
+                unknown_origin = plan.unknown_ids.len(),
                 "background completion run request"
             );
-            checkpoint.record_subagent_completions(action);
-            completion_tool_call_ids.extend(tool_call_ids.into_iter().map(str::to_string));
+            checkpoint.record_subagent_completions(&filtered_action);
         }
         // Task subagent runs carry the parent request id in their headers but
         // resolve their own model to a bare id without the parent's selected
@@ -1642,6 +1863,29 @@ fn spawn_run_request(
                 return;
             }
         };
+        if context.background_completion
+            && !completion_required_origins.is_empty()
+            && !registry
+                .background_completion_origins_valid(&completion_required_origins)
+                .await
+        {
+            registry
+                .consume_background_completions(
+                    &completion_conversation_key,
+                    &completion_tool_call_ids,
+                )
+                .await;
+            if let Some(claims) = completion_claims.as_mut() {
+                claims.settle();
+            }
+            tracing::info!(
+                request_id = handle.request_id(),
+                conversation_id = %prepared.conversation_id,
+                "background completion origin invalidated during prepare; finishing without execution"
+            );
+            finish_consumed_stream(&handle, generation.id).await;
+            return;
+        }
         registry
             .remember_request_conversation(handle.request_id(), &prepared.conversation_id)
             .await;
@@ -1707,6 +1951,7 @@ fn spawn_run_request(
                         messages: prepared.initial_messages.clone(),
                         delivery: MessageDelivery::InsertMessages,
                         interrupted: Vec::new(),
+                        background_completion_tool_call_ids: completion_tool_call_ids.clone(),
                     },
                 )
                 .await;
@@ -1718,6 +1963,9 @@ fn spawn_run_request(
                     registry
                         .mark_background_completion(prepared.conversation_id.as_str(), tool_call_id)
                         .await;
+                }
+                if let Some(claims) = completion_claims.as_mut() {
+                    claims.settle();
                 }
             }
             match delivery {
@@ -1763,11 +2011,13 @@ fn spawn_run_request(
                 }
             }
         }
-        let pending = registry.take_pending(&prepared.conversation_id).await;
-        if !pending.is_empty() {
-            let mut messages = pending
-                .into_iter()
-                .flat_map(|pending| pending.messages)
+        let pending_entries = registry
+            .take_pending_eligible(&prepared.conversation_id)
+            .await;
+        if !pending_entries.is_empty() {
+            let mut messages = pending_entries
+                .iter()
+                .flat_map(|pending| pending.messages.clone())
                 .collect::<Vec<_>>();
             messages.extend(prepared.initial_messages);
             prepared.initial_messages = messages;
@@ -1792,14 +2042,40 @@ fn spawn_run_request(
             *generation.run.lock() = None;
             return;
         }
-        registry
+        let activated = registry
             .activate(
                 conversation_id.clone(),
                 run_id.clone(),
                 handle.clone(),
                 run_handle.clone(),
+                &completion_required_origins,
             )
             .await;
+        if !activated {
+            run_handle.cancel();
+            *generation.run.lock() = None;
+            let restore = pending_entries
+                .into_iter()
+                .filter(|entry| entry.background_completion_tool_call_ids.is_empty())
+                .collect();
+            registry.restore_pending(&conversation_id, restore).await;
+            registry
+                .consume_background_completions(
+                    &completion_conversation_key,
+                    &completion_tool_call_ids,
+                )
+                .await;
+            if let Some(claims) = completion_claims.as_mut() {
+                claims.settle();
+            }
+            tracing::info!(
+                request_id = handle.request_id(),
+                conversation_id = %conversation_id,
+                "background completion origin invalidated before activation; finishing without execution"
+            );
+            finish_consumed_stream(&handle, generation.id).await;
+            return;
+        }
         let cancellation = run_handle.cancellation();
         let engine = RunEngine::new(dependencies.store.clone(), dependencies.provider.clone());
         let core_run = tokio::spawn(async move { engine.run(prepared, port, cancellation).await });

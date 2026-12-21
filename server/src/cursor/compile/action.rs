@@ -22,6 +22,10 @@ pub struct CompiledMessages {
     /// Client-provided results for pending tool calls interrupted by this
     /// message (see [`InterruptedToolResult`]).
     pub interrupted: Vec<InterruptedToolResult>,
+    /// Finished background tool call ids carried by this message batch. Used
+    /// to drop queued background-completion notifications whose originating
+    /// generation was invalidated after they were queued.
+    pub background_completion_tool_call_ids: Vec<String>,
 }
 
 impl CompiledMessages {
@@ -32,6 +36,7 @@ impl CompiledMessages {
             messages: Vec::new(),
             delivery: MessageDelivery::Ignore,
             interrupted: Vec::new(),
+            background_completion_tool_call_ids: Vec::new(),
         }
     }
 }

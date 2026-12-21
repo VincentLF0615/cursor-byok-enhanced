@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.50**，对应插件 `0.3.5`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.51**，对应插件 `0.3.6`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -197,7 +197,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.50
+  --version          → 输出 0.2.51
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -217,7 +217,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.50`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.51`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -548,3 +548,10 @@ is_background =
 - 不实现 `RunInferenceRunRequest` 本地循环（显式关闭 gate）；
 - 不改变 Magpie 网关的路由与计费；
 - 桌面端、管理 API 与上游发布流程保留在仓库中，但不在本分支的重点维护范围内。
+
+### 4.13 失效代后台完成通知门禁（issue #45，0.2.51）
+
+- **现象**：旧 Run A 被取消（或新 generation 取代）后，客户端仍以无 parent headers 的独立 transport 派发 A 先前启动的后台 Shell/Task 的 `background_task_completion`。原实现将其作为独立 root Run 编译（`starts_turn=true`）并在无 active run 时经 `deliver` 入 pending、同 Run `take_pending` 折叠回 `initial_messages` 后启动全新模型循环，导致已取消任务继续执行旧计划（写文件/派发新工具），并在客户端表现为后台 turn 占用活跃 turn。
+- **门禁**：`CancelAction`、同 transport 新 generation 替换、`ConversationRegistry::activate` 抢占前代时登记失效 `run_id`（内存 + `invalidated_generations` 迁移表；transport 断开/引擎退出不登记）；`evaluate_background_completion` 按 `tool_call_id` 回查发起代（`tool_round_calls → tool_rounds → runs`），逐项判定 `valid/stale/progress_only/duplicate/unknown_origin` 并过滤可执行项；stale 仅消费（记入去重表）不触发模型/工具；整批不可执行时以空 `TurnEndedUpdate` + 正常结束流返回并关闭 transport。覆盖 `route_local_append`（HTTP/2 与 BidiAppend 共用）早期评估与过滤、`spawn_run_request` 早检与并发 claim、`prepare` 后与 `activate` 前二次校验（`generation_gate` 原子化）、活跃流 `ConversationAction::BackgroundTaskCompletionAction`、内部 `WakeBackgroundCompletion`、`output::forward_background_completion` 兜底以及 `take_pending_eligible` 队列过滤/恢复。
+- **诊断**：HTTP/2 `agent run stream opened/closed`（reason/frames/parent headers）与其他 message_type 帧记录；`background completion item verdict`（request_id、tool_call_id、verdict、origin_run_id/status）、`background completion evaluated`、`background completion consumed without execution`、`generation invalidated for background completions`；`model context prepared` 增加 `simulated_messages`、`user_message_ids`；pending 日志补 `pending_depth`。
+- **验证**：`server/tests/resume_and_cancel.rs` 新增 3 项（stale 消费无模型/无工具 + 重发去重 + 新用户 turn 正常、progress-only ack、completed origin 正常唤醒对照）；隔离协议 harness 既有 7 场景 + 新增 D1–D6 在新引擎 default/lite 均 13/13，旧 0.2.49 对照 8/13；Grok Build 3.35.12 真机验证（正常后台完成 valid 唤醒、取消后旧代后台完成 stale 消费且客户端 ack 成功无重试、无 turnStarted mismatch）。

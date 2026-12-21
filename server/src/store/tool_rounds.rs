@@ -51,7 +51,50 @@ pub struct PendingCallRecord {
     pub run_head_checkpoint_id: CheckpointId,
 }
 
+/// The conversation and Run that dispatched one tool call, used to attribute
+/// background task completions back to their originating generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallOrigin {
+    pub call_id: String,
+    pub conversation_id: String,
+    pub run_id: String,
+    pub run_status: String,
+    pub cursor_request_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
 impl Store {
+    /// Returns the newest tool-round dispatch records for `call_id` across
+    /// conversations, newest first. Background completions carry only the tool
+    /// call id when the client sends no parent headers; this lookup attributes
+    /// the notification to the generation that launched it.
+    pub async fn tool_call_origins(&self, call_id: &str) -> Result<Vec<ToolCallOrigin>> {
+        let rows = sqlx::query(
+            "SELECT c.call_id, s.conversation_id, s.run_id, s.status,
+                    s.cursor_request_id, r.created_at_ms
+             FROM tool_round_calls c
+             JOIN tool_rounds r ON r.round_id = c.round_id
+             JOIN runs s ON s.run_id = r.run_id
+             WHERE c.call_id = ?
+             ORDER BY r.created_at_ms DESC, c.call_index ASC
+             LIMIT 16",
+        )
+        .bind(call_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ToolCallOrigin {
+                call_id: row.get(0),
+                conversation_id: row.get(1),
+                run_id: row.get(2),
+                run_status: row.get(3),
+                cursor_request_id: row.get(4),
+                created_at_ms: row.get(5),
+            })
+            .collect())
+    }
+
     /// Looks up tool-round call records for `call_ids` in a conversation.
     /// The resume guard uses this to decide whether a pending tool call was
     /// already dispatched (and possibly settled) by an earlier run while the

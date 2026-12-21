@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.51 — 2026-12-21
+
+- **修复（issue #45：已取消/被新 generation 取代的旧代后台任务完成通知仍会启动新的模型循环，按其旧计划继续写文件/派发工具）**：
+  - **根因**：客户端以无 parent headers 的独立 transport 派发 `run_request action="background_task_completion"`；`compile::prepare` 将其投影为 `starts_turn=true`/`background_completion=true`，`spawn_run_request` 在无 active run 时经 `deliver` 入 pending 并立即 `take_pending` 折叠回 `initial_messages` 启动全新 root Run（`RunAction::Start`）。取消路径（`CancelAction` / prepare 取消）与替换路径未留下任何「发起代已失效」标记，首次送达的通知可跨过取消边界独立执行；0.2.49 的取消结清、Resume 守卫与 120s 看门狗均不覆盖该 `starts_turn=true` 新轮。
+  - **失效代登记**：`ConversationRegistry::invalidate_generation` 在 `CancelAction` 命中活跃运行（`cancel_action`）、同 transport 新 generation 替换前代（`superseded_same_transport`）、`activate` 抢占前代（`superseded_by_activation`）时登记失效 `run_id`（内存 + 新迁移 `0011_generation_invalidation.sql` 的 `invalidated_generations` 表，跨重启生效）；transport 断开 / engine shutdown 导致的取消不登记。
+  - **归属回查与逐项判定**：新增 `Store::tool_call_origins`（`tool_round_calls → tool_rounds → runs` 按 `tool_call_id` 回查发起代、状态与请求 id）；`evaluate_background_completion` 逐项给出 `valid / stale / progress_only / duplicate / unknown_origin`（无记录旧客户端按兼容放行并记录 `unknown_origin`），输出过滤后的可执行批次与 `required_origins`，并记录 `background completion item verdict` / `background completion evaluated` 日志（含 `request_id`）。
+  - **消费与执行分离**：失效/进度/重复项只记入去重表（`consume_background_completions`），不触发模型或工具；整批不可执行时不再进入 `compile::prepare` 或启动服务器 generation，而是走 `FinishConsumed`（空 `TurnEndedUpdate` + 正常结束流）。`route_local_append`（HTTP/2 与 BidiAppend 共用）在建 transport/generation 前完成评估与过滤；`spawn_run_request` 重新评估、过滤后再 `claim_background_completions`（并发重复完成只允许一个 generation 进入准备，未接受时 RAII 释放），`prepare` 之后与 `activate` 之前再校验 origin，仍失效则 `finish_consumed_stream` 收尾并恢复无关 pending；`activate` 在 `generation_gate` 锁内原子校验 `required_origins` 并登记被抢占前代失效。
+  - **全入口覆盖**：活跃流 `ConversationAction::BackgroundTaskCompletionAction`、内部 `WakeBackgroundCompletion`（后台子代理唤醒父代前按 parent tool call 归属校验）、`output::forward_background_completion` 兜底评估；`CompiledMessages` 新增 `background_completion_tool_call_ids`，`take_pending_eligible` 丢弃入队后才失效的后台完成条目并将其标记 consumed，`restore_pending` 用于激活中止时恢复无关消息。
+  - **诊断**：HTTP/2 `agent run stream opened` / `agent run stream closed`（reason、frames、parent headers、conversation_hint）与非 run_request/conversation_action 帧记录；`background completion consumed without execution` / `background completion run consumed without execution`、`generation invalidated for background completions`、`background completion consumed; finishing stream without execution`；`model context prepared` 增加 `simulated_messages` 与 `user_message_ids`；pending 日志补 `pending_depth`。
+  - **测试**：`server/tests/resume_and_cancel.rs` 新增 3 项（取消后 stale 后台完成消费不启动模型/不派发工具、重发去重且新用户 turn 正常；progress-only 完成正常 ack；completed origin 正常唤醒模型对照）；迁移版本断言更新至 11；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿。隔离协议 harness 既有 7 场景 + 新增 D1–D6 在新引擎 default/lite 均 13/13（旧 0.2.49 对照 8/13）；Grok Build / Cursor 3.35.12 真机验证：正常未取消后台完成 `verdict=valid` 正常唤醒、取消后旧代后台完成延迟到达时 `verdict=stale` 消费且客户端 23ms 收到 `Request successful` 无重试、无 `host turnStarted event mismatched turnId`。
+- 版本号升至 0.2.51。
+
 ## 0.2.50 — 2026-12-21
 
 - **修复（issue #50：经桥接点击「AI 生成提交信息」稳定 `HTTP 525`）**：

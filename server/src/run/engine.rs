@@ -283,6 +283,20 @@ impl RunEngine {
                 .rev()
                 .map(|message| message.message_id.as_str())
                 .collect();
+            let user_message_ids: Vec<&str> = {
+                let mut ids: Vec<&str> = messages
+                    .iter()
+                    .filter(|message| message.role == Role::User)
+                    .map(|message| message.message_id.as_str())
+                    .collect();
+                let skip = ids.len().saturating_sub(8);
+                ids.drain(..skip);
+                ids
+            };
+            let simulated_messages = messages
+                .iter()
+                .filter(|message| message.origin == Origin::Runtime)
+                .count();
             let history_ends_with_assistant = history
                 .last()
                 .is_some_and(|message| message.role == Role::Assistant);
@@ -293,7 +307,9 @@ impl RunEngine {
                 user_messages,
                 assistant_messages,
                 tool_messages,
+                simulated_messages,
                 tail_message_ids = ?tail_message_ids,
+                user_message_ids = ?user_message_ids,
                 trailing_user_message = !history_ends_with_assistant,
                 continue_tail = history_ends_with_assistant,
                 "model context prepared"

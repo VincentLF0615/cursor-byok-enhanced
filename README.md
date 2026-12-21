@@ -12,7 +12,7 @@
 
 同时，它也是 `magpie-agent-cursor-bridge-enhanced` 插件的**底层引擎**：插件固定引用本仓库的引擎版本，直接克隆源码并构建 `cursor-magpie-bridge`，不再对上游打补丁。两个仓库是**独立项目 + 下游消费者**的关系，本仓库不依赖插件即可使用。
 
-当前同步基线：上游 `v1.0.1`（`2068ab2`），归档 HEAD `31e9f5c`；增强引擎版本 **0.2.50**（桌面端 1.0.6；插件 0.3.5 固定 `engine-0.2.50`）。
+当前同步基线：上游 `v1.0.1`（`2068ab2`），归档 HEAD `31e9f5c`；增强引擎版本 **0.2.51**（桌面端 1.0.6；插件 0.3.6 固定 `engine-0.2.51`）。
 
 ## 二、独立运行与下游消费
 
@@ -39,7 +39,7 @@ Cursor / Grok Build（Cursor）
         │ BidiAppend / RunSSE（HTTPS，经本机代理）
         ▼
 magpie-agent-cursor-bridge-enhanced（Node 插件）
-        │ 固定引用本仓库的 engine-0.2.50，直接克隆源码构建
+        │ 固定引用本仓库的 engine-0.2.51，直接克隆源码构建
         │ connection.json + CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* 环境
         ▼
 cursor-magpie-bridge（本仓库的无头入口）
@@ -224,7 +224,7 @@ cargo test -p cursor-server
 - **唯一基准**：`$HOME/Code/tools/cursor-byok`（归档版，只读）；不要在其中直接修改。
 - **改动落点**：本仓库。引擎改动、格式化、锁文件更新都在这里提交。
 - **独立发布**：本仓库按自身版本发布；归档基准只用于差异比较，不是运行时依赖。
-- **下游插件**：`magpie-agent-cursor-bridge-enhanced` 直接克隆本仓库的固定标签（`engine-0.2.50`）并构建 `cursor-magpie-bridge`，不再维护 `source.patch`。引擎升级时，插件更新固定标签/commit、重建五平台二进制与 `integrity.json` 摘要。详见 [docs/SYNC.md](./docs/SYNC.md)。
+- **下游插件**：`magpie-agent-cursor-bridge-enhanced` 直接克隆本仓库的固定标签（`engine-0.2.51`）并构建 `cursor-magpie-bridge`，不再维护 `source.patch`。引擎升级时，插件更新固定标签/commit、重建五平台二进制与 `integrity.json` 摘要。详见 [docs/SYNC.md](./docs/SYNC.md)。
 - **相互引用**：本仓库 README 与插件仓库 README、`THIRD_PARTY_NOTICES.md` 互相链接，便于从任一端找到引擎源码与消费方。
 
 ## 十、许可证与致谢

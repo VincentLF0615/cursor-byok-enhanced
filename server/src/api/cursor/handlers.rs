@@ -652,7 +652,7 @@ pub(crate) enum LocalAppendOutcome {
 pub(crate) async fn route_local_append(
     registry: &TransportRegistry,
     headers: &HeaderMap,
-    decoded: bidi::DecodedAppend,
+    mut decoded: bidi::DecodedAppend,
     trace: &crate::cursor::services::observability::CursorTraceRecorder,
     trace_body: &Bytes,
     trace_metadata: &serde_json::Value,
@@ -755,6 +755,126 @@ pub(crate) async fn route_local_append(
             );
             return Err(error);
         }
+    }
+    // Evaluate every background completion item against its originating
+    // generation before any transport/generation is created: notifications
+    // from a cancelled or superseded generation are consumed and acknowledged
+    // without starting a model turn (issue #45).
+    let mut consumed_completion_ack = None;
+    if let Some(action) = decoded.background_completion_action().cloned() {
+        let request_conversation = conversation_id.clone().filter(|id| !id.is_empty());
+        let dedup_conversation = request_conversation
+            .clone()
+            .unwrap_or_else(|| decoded.request_id.clone());
+        let plan = registry
+            .conversations()
+            .evaluate_background_completion(
+                &decoded.request_id,
+                &dedup_conversation,
+                request_conversation.as_deref(),
+                &action,
+            )
+            .await;
+        registry
+            .conversations()
+            .consume_background_completions(&dedup_conversation, &plan.stale_ids)
+            .await;
+        match plan.action.clone() {
+            None => {
+                tracing::info!(
+                    request_id = %decoded.request_id,
+                    conversation_id = %dedup_conversation,
+                    stale = plan.stale_ids.len(),
+                    duplicate = plan.duplicate_ids.len(),
+                    progress_only = plan.progress_count,
+                    unknown_origin = plan.unknown_ids.len(),
+                    "background completion consumed without execution"
+                );
+                let only_duplicate = plan.stale_ids.is_empty()
+                    && plan.progress_count == 0
+                    && plan.unknown_ids.is_empty()
+                    && !plan.duplicate_ids.is_empty();
+                consumed_completion_ack = Some((dedup_conversation, only_duplicate));
+            }
+            Some(filtered) => {
+                if filtered.completions.len() != action.completions.len() {
+                    if let Some(
+                        crate::cursor::protocol::proto::agent::v1::agent_client_message::Message::RunRequest(request),
+                    ) = decoded.message.message.as_mut()
+                    {
+                        if let Some(
+                            crate::cursor::protocol::proto::agent::v1::conversation_action::Action::BackgroundTaskCompletionAction(slot),
+                        ) = request
+                            .action
+                            .as_mut()
+                            .and_then(|action| action.action.as_mut())
+                        {
+                            *slot = filtered.clone();
+                        }
+                    }
+                    tracing::info!(
+                        request_id = %decoded.request_id,
+                        conversation_id = %dedup_conversation,
+                        stale = plan.stale_ids.len(),
+                        duplicate = plan.duplicate_ids.len(),
+                        kept = filtered.completions.len(),
+                        "background completion batch filtered to executable items"
+                    );
+                }
+            }
+        }
+    }
+    if let Some((conversation_id, only_duplicate)) = consumed_completion_ack {
+        if registry.local(&decoded.request_id).await.is_some() {
+            // The resend shares the original transport; closing it here would
+            // truncate the request that is still running.
+            trace.request(
+                "bidi_request",
+                trace_body.clone(),
+                trace_outcome(
+                    trace_metadata.clone(),
+                    true,
+                    if only_duplicate {
+                        "duplicate_completion"
+                    } else {
+                        "consumed_completion"
+                    },
+                    None,
+                ),
+            );
+            return Ok(LocalAppendOutcome::Duplicate);
+        }
+        let handle = registry
+            .get_or_create_for_append(&decoded.request_id, decoded.model_id().is_some())
+            .await?;
+        handle
+            .command(if only_duplicate {
+                TransportCommand::FinishDuplicate
+            } else {
+                TransportCommand::FinishConsumed
+            })
+            .await?;
+        tracing::info!(
+            request_id = %decoded.request_id,
+            conversation_id,
+            only_duplicate,
+            "background completion consumed; finishing stream without execution"
+        );
+        trace.request(
+            "bidi_request",
+            trace_body.clone(),
+            trace_outcome(
+                trace_metadata.clone(),
+                true,
+                if only_duplicate {
+                    "duplicate_completion"
+                } else {
+                    "consumed_completion"
+                },
+                None,
+            ),
+        );
+        return Ok(LocalAppendOutcome::Duplicate);
     }
     // Grok Build resends the same completion while it has not received the run
     // stream yet. A batch that was already accepted is a duplicate: finish the

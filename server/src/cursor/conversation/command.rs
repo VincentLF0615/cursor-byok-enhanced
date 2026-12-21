@@ -42,6 +42,10 @@ pub enum TransportCommand {
     /// A resend of a completion that was already accepted. The transport that
     /// carried the resend ends normally without touching the original run.
     FinishDuplicate,
+    /// A background completion consumed without executing (stale origin,
+    /// duplicate, or progress-only). Ends the stream with an empty turn end
+    /// so the client can dequeue it.
+    FinishConsumed,
     /// A ConversationAction that arrived on a transport which no longer owns
     /// the conversation's active run. The owning transport applies it to its
     /// active generation and sends delivery state back to `origin`.
