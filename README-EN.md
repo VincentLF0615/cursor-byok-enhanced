@@ -14,7 +14,7 @@ It is also the **underlying engine** of `magpie-agent-cursor-bridge-enhanced`: t
 
 The archive HEAD contains an upstream "external API" feature added after `v1.0.1`; this repository keeps that history unchanged. Enhancement commits sit after the archive HEAD.
 
-Baseline: upstream `v1.0.1` (`2068ab2`), archive HEAD `31e9f5c`. Enhanced engine version: **0.2.55**, matching `engineVersion` in the plugin's `integrity.json` at plugin `0.3.11`.
+Baseline: upstream `v1.0.1` (`2068ab2`), archive HEAD `31e9f5c`. Enhanced engine version: **0.2.56**, matching `engineVersion` in the plugin's `integrity.json` at plugin `0.3.14`.
 
 ## Standalone use and downstream consumption
 
@@ -41,7 +41,7 @@ Cursor / Grok Build (Cursor)
         │ BidiAppend / RunSSE over an HTTPS proxy
         ▼
 magpie-agent-cursor-bridge-enhanced (Node plugin)
-        │ pins engine-0.2.55 and clones this repository directly
+        │ pins engine-0.2.56 and clones this repository directly
         │ connection.json + CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* environment
         ▼
 cursor-magpie-bridge (this repository's headless entrypoint)
@@ -221,7 +221,7 @@ Upstream CI (`.github/workflows/ci.yml`) runs fmt, clippy, and tests for the who
 - **Baseline**: `$HOME/Code/tools/cursor-byok` (archived, read-only). Never edit it in place.
 - **Changes land here.** Engine changes, formatting, and lockfile updates are committed in this repository.
 - **Independent releases**: this repository releases on its own version line; the archive is a comparison baseline, not a runtime dependency.
-- **Downstream plugin**: `magpie-agent-cursor-bridge-enhanced` clones a pinned tag (`engine-0.2.55`) of this repository and builds `cursor-magpie-bridge` directly; it no longer maintains `source.patch`. Engine upgrades update the pinned tag/commit and rebuild the five platform binaries plus `integrity.json` digests. See [docs/SYNC.md](./docs/SYNC.md).
+- **Downstream plugin**: `magpie-agent-cursor-bridge-enhanced` clones a pinned tag (`engine-0.2.56`) of this repository and builds `cursor-magpie-bridge` directly; it no longer maintains `source.patch`. Engine upgrades update the pinned tag/commit and rebuild the five platform binaries plus `integrity.json` digests. See [docs/SYNC.md](./docs/SYNC.md).
 - **Cross-references**: this README, the plugin README, and `THIRD_PARTY_NOTICES.md` link to each other.
 
 ## License and acknowledgements

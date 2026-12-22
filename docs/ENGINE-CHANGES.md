@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.55**，对应插件 `0.3.11`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.56**，对应插件 `0.3.14`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -198,7 +198,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.55
+  --version          → 输出 0.2.56
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -218,7 +218,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.55`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.56`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -595,3 +595,10 @@ is_background =
 - **根因**：`bin/cursor-magpie-bridge.rs` 的 `short_name()` 按 ` · ` 切段只取第一段，把 Magpie 模型名（`magpie_label`，形如 `模型名 · 供应商`）的供应商后缀丢弃。截断原为规避上游 `"${name} · ${id}"` 拼出的三段长名。
 - **修复**：默认显示名保留完整 `模型名 · 供应商` 标签，仅剥离末尾与模型 ID 相同的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`BridgeModel` 新增 `alias` 字段，控制台自定义显示名（别名）以 `alias: true` 下发并原样显示，不追加供应商、不剥离任何段。
 - **验证**：`bin/cursor-magpie-bridge` 新增两段标签保留、三段剥 ID、别名原样、同名不同供应商标签区分用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server --bin cursor-magpie-bridge` 通过。
+
+### 4.17 native-tls 启用 ALPN 访问 HTTP/2-only 官方上游（issue #57，0.2.56）
+
+- **现象**：0.3.13 / 引擎 0.2.55 开启官方模型共存后，官方模型（`grok-4.6`、`gemini-4-neon` 等）被路由到 `agentn.global.api5.cursor.sh` 时全部失败，`engine.log` 记录 `forwarding HTTP/2 Cursor Run` 后 `Cursor upstream HTTP/2 Run failed ... error sending request`，`UpdateConversationMetadata` 等请求同样 502；发往 `api2.cursor.sh` 的请求正常。
+- **根因**：0.2.53 起官方模型 HTTP/2 `AgentService/Run` 与 `CursorProxy` 转发改经 `NetworkClients::cursor_client()`（reqwest + `use_native_tls()` + 系统代理）。`server/Cargo.toml` 的 reqwest 特性开启了 `http2` 与 `native-tls` 但缺少 `native-tls-alpn`；reqwest 0.12 中 native-tls 后端的 ALPN 全部受该特性门控（`async_impl/client.rs` 的 `request_alpns(&["h2", "http/1.1"])` 与 `connect.rs` 的 `negotiated_alpn() == b"h2" → negotiated_h2()`），未启用时客户端不发送 ALPN 也不会切换 h2，实际只能发 HTTP/1.1。`agentn.global.api5.cursor.sh` 是 HTTP/2-only 服务端（`api2.cursor.sh` 同时支持 HTTP/1.1 与 HTTP/2），因此必失败。
+- **修复**：reqwest features 增加 `native-tls-alpn`（启用 `native-tls/alpn` 与 `hyper-tls/alpn`；native-tls 0.2.18 的 Schannel / Security Framework / OpenSSL 后端均实现 ALPN；不引入新依赖、不改 `Cargo.lock`）。native-tls 客户端通告 `h2, http/1.1` 并按协商结果切换 h2；不支持 h2 的上游与本地 HTTP 连接保持原行为。
+- **验证**：`network::tests::native_tls_clients_advertise_h2_over_alpn` 捕获 `client_builder` 发出的 TLS ClientHello，断言 ALPN 列表含 `h2` 与 `http/1.1`（移除该特性时用例失败：`client did not advertise h2 ALPN: []`）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿；Windows 真机验证见 CHANGELOG。

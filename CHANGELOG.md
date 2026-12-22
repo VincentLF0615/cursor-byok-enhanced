@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.56 — 2026-12-22
+
+- **修复（issue #57：官方模型转发到 HTTP/2-only 的 `agentn.global.api5.cursor.sh` 全部失败）**：
+  - **根因**：0.2.53 起官方模型 HTTP/2 `AgentService/Run` 与 `CursorProxy` 请求改经 `NetworkClients::cursor_client()`（reqwest + `use_native_tls()` + 系统代理）。`server/Cargo.toml` 的 reqwest 特性开启了 `http2` 与 `native-tls` 但缺少 `native-tls-alpn`；reqwest 0.12 中 native-tls 后端的 ALPN 全部受该特性门控（`async_impl/client.rs` 的 `tls.request_alpns(&["h2","http/1.1"])` 与 `connect.rs` 的 `negotiated_alpn() == b"h2" → negotiated_h2()`），未启用时客户端不发送 ALPN 也不会切换 h2，实际只能发 HTTP/1.1。`agentn.global.api5.cursor.sh` 为 HTTP/2-only 服务端（`api2.cursor.sh` 同时支持 HTTP/1.1 与 HTTP/2），被路由到该主机的官方模型 Run、`UpdateConversationMetadata` 等请求必然 `error sending request`（issue 实测 grok-4.6 48 次失败 47 次，元数据请求 71 次全失败）。
+  - **修复**：reqwest features 增加 `native-tls-alpn`（启用 `native-tls/alpn` 与 `hyper-tls/alpn`；native-tls 0.2.18 的 Schannel / Security Framework / OpenSSL 后端均实现 ALPN；不引入新依赖、不改 `Cargo.lock`）。native-tls 客户端开始通告 ALPN 并按协商结果使用 h2；不支持 h2 的上游与本地 HTTP 连接保持原行为。
+  - **测试**：`network::tests::native_tls_clients_advertise_h2_over_alpn` 捕获 `client_builder` 发出的 TLS ClientHello，断言 ALPN 列表包含 `h2` 与 `http/1.1`（移除该特性时用例失败：`client did not advertise h2 ALPN: []`）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 286 + bin 13 + 集成测试全部通过；本机 CRLF 检出下既有的 `prefix_stability` 模板断言失败与本次改动无关）。
+  - **真机验证（Windows 10，隔离引擎 + 真实 Cursor 上游）**：经引擎代理请求 `POST https://agentn.global.api5.cursor.sh/agent.v1.AgentService/UpdateConversationMetadata`，0.2.55 返回 502 `error sending request for url (...)`；0.2.56 返回 415 `Unsupported Media Type`，日志 `forwarded Cursor backend request ... upstream_host=agentn.global.api5.cursor.sh status=415`，`api2.cursor.sh` 同请求保持 415 正常（本机直连 `agentn.global.api5.cursor.sh` 仅 HTTP/2 可访问：`curl --http2` 200、`--http1.1` 协议错误）。
+- 版本号升至 0.2.56。
+
 ## 0.2.55 — 2026-12-22
 
 - **修复（issue #55：根会话全量内联 MCP `input_schema` 导致 `request-context` 不可压缩爆炸，叠加 1M 模型默认 Context=200K 触发 `context overflow after compaction`）**：

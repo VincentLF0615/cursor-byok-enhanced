@@ -230,4 +230,97 @@ mod tests {
             "loopback destination unexpectedly reached the configured proxy"
         );
     }
+
+    /// Returns the ALPN protocol list advertised in a TLS ClientHello, or
+    /// `None` while the buffer does not yet hold a complete ClientHello.
+    fn client_hello_alpn(data: &[u8]) -> Option<Vec<String>> {
+        if data.len() < 5 || data[0] != 0x16 {
+            return None;
+        }
+        let record_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+        let record = data.get(5..5 + record_len)?;
+        if record.len() < 4 || record[0] != 0x01 {
+            return None;
+        }
+        let handshake_len =
+            ((record[1] as usize) << 16) | ((record[2] as usize) << 8) | record[3] as usize;
+        let body = record.get(4..4 + handshake_len)?;
+        let mut offset = 2 + 32;
+        let session_len = *body.get(offset)? as usize;
+        offset += 1 + session_len;
+        let suites_len = u16::from_be_bytes([*body.get(offset)?, *body.get(offset + 1)?]) as usize;
+        offset += 2 + suites_len;
+        let methods_len = *body.get(offset)? as usize;
+        offset += 1 + methods_len;
+        let extensions_len =
+            u16::from_be_bytes([*body.get(offset)?, *body.get(offset + 1)?]) as usize;
+        offset += 2;
+        let extensions = body.get(offset..offset + extensions_len)?;
+        let mut cursor = 0;
+        while cursor + 4 <= extensions.len() {
+            let kind = u16::from_be_bytes([extensions[cursor], extensions[cursor + 1]]);
+            let len = u16::from_be_bytes([extensions[cursor + 2], extensions[cursor + 3]]) as usize;
+            let value = extensions.get(cursor + 4..cursor + 4 + len)?;
+            if kind == 0x0010 {
+                let mut protocols = Vec::new();
+                let mut position = 2;
+                while position < value.len() {
+                    let name_len = value[position] as usize;
+                    position += 1;
+                    let name = value.get(position..position + name_len)?;
+                    protocols.push(String::from_utf8_lossy(name).into_owned());
+                    position += name_len;
+                }
+                return Some(protocols);
+            }
+            cursor += 4 + len;
+        }
+        Some(Vec::new())
+    }
+
+    #[tokio::test]
+    async fn native_tls_clients_advertise_h2_over_alpn() {
+        // agentn.global.api5.cursor.sh only speaks HTTP/2; reqwest's
+        // native-tls backend sends ALPN and switches to h2 only when the
+        // `native-tls-alpn` feature is enabled (issue #57).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut hello = Vec::new();
+            loop {
+                let mut chunk = [0_u8; 1024];
+                let read = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut chunk))
+                    .await
+                    .expect("ClientHello in time")
+                    .expect("read ClientHello");
+                assert!(read > 0, "connection closed before ClientHello completed");
+                hello.extend_from_slice(&chunk[..read]);
+                if let Some(protocols) = client_hello_alpn(&hello) {
+                    return protocols;
+                }
+            }
+        });
+        let store = crate::store::Store::connect_lite().await.unwrap();
+        let client = client_builder(&store)
+            .await
+            .unwrap()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get(format!("https://{address}/")).send(),
+        )
+        .await;
+        let protocols = server.await.unwrap();
+        assert!(
+            protocols.iter().any(|protocol| protocol == "h2"),
+            "client did not advertise h2 ALPN: {protocols:?}"
+        );
+        assert!(
+            protocols.iter().any(|protocol| protocol == "http/1.1"),
+            "client did not advertise http/1.1 ALPN: {protocols:?}"
+        );
+    }
 }
