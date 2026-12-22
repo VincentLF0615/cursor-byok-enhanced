@@ -301,7 +301,7 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
         .into_iter()
         .map(|(value, display_name)| (value.to_owned(), display_name.to_owned()))
         .collect::<Vec<_>>();
-    if let Some(tokens) = context_window_tokens {
+    if let Some(tokens) = context_window_tokens.filter(|tokens| *tokens > 0) {
         let value = tokens.to_string();
         let duplicate = contexts
             .iter()
@@ -311,6 +311,22 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
         }
     }
     contexts
+}
+
+/// Context value of the model's default variant. It follows the declared
+/// window (issue #55): an exact match against the standard choices (1M →
+/// "1m", 500K → "500k"), otherwise the custom numeric value that
+/// `context_options()` adds (for example "128000"). Models without a declared
+/// window keep the 200K default.
+fn default_context_value(context_window_tokens: Option<u64>) -> String {
+    let Some(tokens) = context_window_tokens.filter(|tokens| *tokens > 0) else {
+        return DEFAULT_CONTEXT.to_owned();
+    };
+    CONTEXTS
+        .into_iter()
+        .find(|(value, _)| parse_token_count(value) == Some(tokens))
+        .map(|(value, _)| value.to_owned())
+        .unwrap_or_else(|| tokens.to_string())
 }
 
 /// Restrict a dedicated bridge to its own provider catalogue.
@@ -919,6 +935,7 @@ fn unary_payload(body: &Bytes) -> Result<(bool, Bytes)> {
 
 fn available_model(model: &ModelConfig, aliases: &[String]) -> AvailableModel {
     let contexts = context_options(model.context_window_tokens);
+    let default_context = default_context_value(model.context_window_tokens);
     let tooltip = model_tooltip(model);
     let variants = model_variants(
         &model.model_hash,
@@ -926,6 +943,7 @@ fn available_model(model: &ModelConfig, aliases: &[String]) -> AvailableModel {
         &tooltip,
         &contexts,
         true,
+        &default_context,
     );
     let legacy_slugs = variants
         .iter()
@@ -1054,6 +1072,7 @@ fn model_variants(
     tooltip: &TooltipData,
     contexts: &[(String, String)],
     thinking: bool,
+    default_context: &str,
 ) -> Vec<ModelVariant> {
     // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast。
     let efforts: &[Option<(&str, &str)>] = if thinking {
@@ -1075,10 +1094,10 @@ fn model_variants(
                     name,
                     display_name,
                     tooltip,
-                    context,
-                    context_name,
+                    (context, context_name),
                     *effort,
                     fast,
+                    default_context,
                 ));
             }
         }
@@ -1090,13 +1109,14 @@ fn model_variant(
     name: &str,
     display_name: &str,
     tooltip: &TooltipData,
-    context: &str,
-    context_name: &str,
+    context: (&str, &str),
     effort: Option<(&str, &str)>,
     fast: bool,
+    default_context: &str,
 ) -> ModelVariant {
+    let (context, context_name) = context;
     let mut suffix = Vec::with_capacity(3);
-    if context != DEFAULT_CONTEXT {
+    if context != default_context {
         suffix.push(context_name);
     }
     if let Some((_, effort_name)) = effort {
@@ -1114,7 +1134,7 @@ fn model_variant(
         )
     };
     let is_default =
-        context == DEFAULT_CONTEXT && !fast && effort.is_none_or(|(effort, _)| effort == "high");
+        context == default_context && !fast && effort.is_none_or(|(effort, _)| effort == "high");
     let mut parameter_values = vec![ModelParameterValue {
         id: "context".into(),
         value: context.into(),
@@ -1165,7 +1185,14 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
     };
     // Effort 与上下文档位由宿主统一提供,与内置模型一致;插件不再声明这两项。
     let contexts = context_options(None);
-    let variants = model_variants(&model.id, &model.display_name, &tooltip, &contexts, true);
+    let variants = model_variants(
+        &model.id,
+        &model.display_name,
+        &tooltip,
+        &contexts,
+        true,
+        DEFAULT_CONTEXT,
+    );
     let legacy_slugs = variants
         .iter()
         .filter_map(|variant| variant.legacy_slug.clone())
@@ -1295,6 +1322,105 @@ mod tests {
         assert_eq!(available.client_display_name.as_deref(), Some("Renamed"));
         assert_eq!(available.id_aliases, vec!["legacy-hash".to_string()]);
         assert_eq!(available_model(&model, &[]).name, available.name);
+    }
+
+    fn variant_value<'a>(variant: &'a ModelVariant, id: &str) -> Option<&'a str> {
+        variant
+            .parameter_values
+            .iter()
+            .find(|value| value.id == id)
+            .map(|value| value.value.as_str())
+    }
+
+    #[test]
+    fn default_variant_follows_the_declared_context_window() {
+        // Issue #55: a model declaring 1M kept the 200K default variant, so
+        // Cursor sent context=200k and compaction used an 180K budget.
+        let declared = ModelConfig {
+            context_window_tokens: Some(1_000_000),
+            ..model()
+        };
+        let available = available_model(&declared, &[]);
+        let defaults = available
+            .variants
+            .iter()
+            .filter(|variant| variant.is_default_max_config == Some(true))
+            .collect::<Vec<_>>();
+        assert_eq!(defaults.len(), 1);
+        let default = defaults[0];
+        assert_eq!(variant_value(default, "context"), Some("1m"));
+        assert_eq!(variant_value(default, "reasoning"), Some("high"));
+        assert_eq!(variant_value(default, "fast"), Some("false"));
+        assert_eq!(default.is_default_non_max_config, Some(true));
+        assert_eq!(
+            default.variant_string_representation.as_deref(),
+            Some("local-model-hash[context=1m,reasoning=high,fast=false]")
+        );
+        assert!(default.display_name.contains("High"));
+        assert!(!default.display_name.contains("1M"));
+
+        let legacy = available
+            .variants
+            .iter()
+            .find(|variant| {
+                variant_value(variant, "context") == Some("200k")
+                    && variant_value(variant, "reasoning") == Some("high")
+                    && variant_value(variant, "fast") == Some("false")
+            })
+            .expect("200k variant stays selectable");
+        assert_eq!(legacy.is_default_max_config, None);
+        assert_eq!(legacy.is_default_non_max_config, None);
+        assert!(legacy.display_name.contains("200K"));
+
+        let contexts = available
+            .parameter_definitions
+            .iter()
+            .find(|definition| definition.id == "context")
+            .and_then(|definition| definition.parameter_type.as_ref())
+            .and_then(|parameter_type| parameter_type.enum_parameter.as_ref())
+            .expect("context enum parameter");
+        assert_eq!(
+            contexts
+                .values
+                .iter()
+                .map(|value| value.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["200k", "356k", "500k", "800k", "1m"]
+        );
+    }
+
+    #[test]
+    fn default_context_keeps_200k_unless_the_model_declares_a_window() {
+        assert_eq!(default_context_value(None), "200k");
+        assert_eq!(default_context_value(Some(0)), "200k");
+        assert_eq!(default_context_value(Some(200_000)), "200k");
+        assert_eq!(default_context_value(Some(500_000)), "500k");
+        assert_eq!(default_context_value(Some(1_000_000)), "1m");
+        assert_eq!(default_context_value(Some(128_000)), "128000");
+
+        let undeclared = available_model(&model(), &[]);
+        let default = undeclared
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_max_config == Some(true))
+            .expect("default variant");
+        assert_eq!(variant_value(default, "context"), Some("200k"));
+
+        let custom = available_model(
+            &ModelConfig {
+                context_window_tokens: Some(128_000),
+                ..model()
+            },
+            &[],
+        );
+        let default = custom
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_max_config == Some(true))
+            .expect("default variant");
+        assert_eq!(variant_value(default, "context"), Some("128000"));
+        assert!(default.display_name.contains("High"));
+        assert!(!default.display_name.contains("128K"));
     }
 
     #[test]

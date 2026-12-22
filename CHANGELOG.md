@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.55 — 2026-12-22
+
+- **修复（issue #55：根会话全量内联 MCP `input_schema` 导致 `request-context` 不可压缩爆炸，叠加 1M 模型默认 Context=200K 触发 `context overflow after compaction`）**：
+  - **根因一（根会话未启用精简目录）**：`compile/context.rs` 的 `mcp_catalog_mode()` 对根运行无条件返回 Full，`compile_mcp_descriptor()` 将每个 MCP 工具的完整 `input_schema` / `definition_path` 内联进 `<mcp_meta_tools>`；而 `run/compaction.rs::partition()` 按设计保留最新 `request-context:*` 消息，`validate_compacted()` 估算 `prompt + 保留消息 + 摘要` 超过预算即报错，固定底噪本身超过预算时压缩永远无法收敛。481 个工具的目录约 47.5 万 tokens。
+  - **修复一**：`mcp_catalog_mode(context)` 不再区分根运行与子代理，完整目录估算超过 `MCP_CATALOG_COMPACT_TOKENS = 8_000` 即进入 Compact（server + 工具名 + 120 字符首行用途，省略 schema 与 definition path，引导 `GetMcpTools` → `CallMcpTool`）；`compile/run.rs` 在 Compact 运行的 prompt 工具集缺少 `GetMcpTools` 时（Ask / Plan / Debug / Multitask 静态清单未声明），从内置工具目录补入该定义，普通运行工具集与 `prefix_stability` 摘要不变。
+  - **根因二（默认 Context 档位固定 200K）**：`services/model_catalog.rs` 的 `DEFAULT_CONTEXT = "200k"` 对所有模型固定，`is_default_*` 与显示名后缀都按它判断；客户端默认变体发送 `context=200k`，`compile/model.rs` 解析为 200,000 后 `configuration.rs::configure()` 以请求参数优先，覆盖 DB 中声明的 `context_window_tokens = 1,000,000`，压缩预算只有 180,000。
+  - **修复二**：`default_context_value(context_window_tokens)` 让默认变体跟随声明窗口：与标准档位精确匹配取该档（1M → `1m`、500K → `500k`、200K → `200k`），自定义窗口取数值（如 `128000`），未声明保持 `200k`；`model_variants()` / `model_variant()` 的默认标记与显示名后缀基于该默认档位；`available_plugin_model()` 仍为 `200k`；手动选档仍以请求参数为准。
+  - **规则去重**：`compile_context()` 对 `rules` / `non_file_rules` / `cloud_rule` 按 `trim()` 后内容去重并保持客户端顺序，消除多仓库工作区重复 `<user_rule>` 底噪。
+  - **测试**：`context.rs` 新增根/子代理大目录 Compact、481 工具场景、规则去重用例；`model_catalog.rs` 新增 1M 默认变体 / 自定义 128000 / 未声明 200k 用例；`compile/model.rs` 新增 `context=1m` 解析用例；`prompting/compiler.rs` 新增内置工具解析用例；新增集成测试 `server/tests/mcp_catalog_compaction.rs`（根 Agent/Plan 大目录精简且 `GetMcpTools` 可调用、Plan 小目录保持 Full 且不注入工具）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 285 + 集成测试全部通过）。
+- 版本号升至 0.2.55。
+
 ## 0.2.54 — 2026-12-22
 
 - **修复（issue #54：多个供应商共用同名模型时，Grok Build（Cursor）模型列表无法区分供应商）**：

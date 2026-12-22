@@ -157,4 +157,20 @@ mod tests {
         assert_eq!(model.latency, ModelLatency::Standard);
         assert!(!model.reasoning.enabled);
     }
+
+    #[test]
+    fn parses_the_context_window_parameter() {
+        let requested = pb::RequestedModel {
+            model_id: "test-model".into(),
+            parameters: vec![pb::requested_model::ModelParameterValue {
+                id: "context".into(),
+                value: "1m".into(),
+            }],
+            ..Default::default()
+        };
+
+        let model = from_requested(&requested, None).expect("context parameter parses");
+
+        assert_eq!(model.context_window_tokens, Some(1_000_000));
+    }
 }

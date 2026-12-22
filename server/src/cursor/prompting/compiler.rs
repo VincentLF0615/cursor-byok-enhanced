@@ -22,6 +22,24 @@ impl PromptCompiler {
         render(&self.assets.mode(mode).runtime, values)
     }
 
+    /// A built-in tool definition shared by the mode catalogues. Compacted MCP
+    /// catalogues point the model at `GetMcpTools`; modes whose manifest omits
+    /// it receive this definition for that run (issue #55).
+    pub fn builtin_tool(&self, name: &str) -> Option<ToolDefinition> {
+        [
+            Mode::Agent,
+            Mode::Subagent,
+            Mode::Ask,
+            Mode::Plan,
+            Mode::Debug,
+            Mode::Multitask,
+        ]
+        .into_iter()
+        .flat_map(|mode| self.assets.mode(mode).tools.iter())
+        .find(|tool| tool.name == name)
+        .cloned()
+    }
+
     pub fn prompt_spec(
         &self,
         mode: Mode,
@@ -91,4 +109,20 @@ fn append_dynamic_tools(
         tools.push(tool);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_tool_resolves_get_mcp_tools() {
+        let compiler = PromptCompiler::new(PromptAssets::embedded().expect("embedded prompts"));
+        let tool = compiler
+            .builtin_tool("GetMcpTools")
+            .expect("GetMcpTools definition");
+        assert_eq!(tool.name, "GetMcpTools");
+        assert!(tool.parameters.is_object());
+        assert!(compiler.builtin_tool("NotATool").is_none());
+    }
 }

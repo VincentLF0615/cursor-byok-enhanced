@@ -14,7 +14,7 @@ It is also the **underlying engine** of `magpie-agent-cursor-bridge-enhanced`: t
 
 The archive HEAD contains an upstream "external API" feature added after `v1.0.1`; this repository keeps that history unchanged. Enhancement commits sit after the archive HEAD.
 
-Baseline: upstream `v1.0.1` (`2068ab2`), archive HEAD `31e9f5c`. Enhanced engine version: **0.2.24**, matching `engineVersion` in the plugin's `integrity.json` at plugin `0.2.67`.
+Baseline: upstream `v1.0.1` (`2068ab2`), archive HEAD `31e9f5c`. Enhanced engine version: **0.2.55**, matching `engineVersion` in the plugin's `integrity.json` at plugin `0.3.11`.
 
 ## Standalone use and downstream consumption
 
@@ -41,7 +41,7 @@ Cursor / Grok Build (Cursor)
         │ BidiAppend / RunSSE over an HTTPS proxy
         ▼
 magpie-agent-cursor-bridge-enhanced (Node plugin)
-        │ pins engine-0.2.54 and clones this repository directly
+        │ pins engine-0.2.55 and clones this repository directly
         │ connection.json + CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* environment
         ▼
 cursor-magpie-bridge (this repository's headless entrypoint)
@@ -69,9 +69,10 @@ See [docs/ENGINE-CHANGES.md](./docs/ENGINE-CHANGES.md) for code locations and te
 | 5 | Completion idempotency | The client resends the same completion until it sees a run stream (observed 5 times in 5 minutes) | Validate the batch before taking any dedup slot; dedup by `conversation_id + tool_call_id` for 5 minutes; finish duplicate streams normally |
 | 6 | Headless runtime | The upstream entrypoint targets the desktop app and writes Cursor settings/account state | New `cursor-magpie-bridge` entrypoint: local TLS proxy + backend only, stdout events, stdin watchdog, catalogue hot reload, port reuse |
 | 7 | Catalogue / Statsig | Unauthenticated Cursor gets 401 from upstream Statsig; subscription models leak into the menu; the Auto view is uncontrollable | `LocalCatalogOnly` publishes only local models and hides Auto; optional official-catalogue merge; corrected decimal djb2 (`hash*31+charCode`); local fallback on merge failure |
-| 8 | Large MCP catalogues | Subagents with hundreds of MCP tools overflow the fixed request-context budget | Compact rendering above ~8,000 tokens (no schemas, point to `GetMcpTools`); projection keeps only the newest request-context message |
+| 8 | Large MCP catalogues | Root runs and subagents with hundreds of MCP tools overflow the fixed request-context budget and compaction cannot converge | Compact rendering above ~8,000 tokens for root runs and subagents (no schemas, point to `GetMcpTools`; modes lacking that tool receive its definition); duplicate rules deduplicated; projection keeps only the newest request-context message |
 | 9 | Linux trust without root | Upstream only checks a system anchor, so Linux trust needs root | Accept Cursor `argv.json` and the installer's NSS fingerprint; vendored OpenSSL enables cross builds |
 | 10 | Lite mode | `bridge.db` keeps growing; disk-sensitive setups want forwarding only | In-memory shared-cache SQLite; reuse `CURSOR_BRIDGE_PROXY_PORT`; no conversation data reaches disk |
+| 11 | Default context tier | A model declaring a 1M window still defaulted to the 200K variant, leaving a 180K compaction budget | The default catalogue variant follows the declared context window (1M → `1m`, 500K → `500k`, custom windows use their numeric value, undeclared stays `200k`); an explicit request choice still wins |
 
 ## Quick start
 
@@ -220,7 +221,7 @@ Upstream CI (`.github/workflows/ci.yml`) runs fmt, clippy, and tests for the who
 - **Baseline**: `$HOME/Code/tools/cursor-byok` (archived, read-only). Never edit it in place.
 - **Changes land here.** Engine changes, formatting, and lockfile updates are committed in this repository.
 - **Independent releases**: this repository releases on its own version line; the archive is a comparison baseline, not a runtime dependency.
-- **Downstream plugin**: `magpie-agent-cursor-bridge-enhanced` clones a pinned tag (`engine-0.2.54`) of this repository and builds `cursor-magpie-bridge` directly; it no longer maintains `source.patch`. Engine upgrades update the pinned tag/commit and rebuild the five platform binaries plus `integrity.json` digests. See [docs/SYNC.md](./docs/SYNC.md).
+- **Downstream plugin**: `magpie-agent-cursor-bridge-enhanced` clones a pinned tag (`engine-0.2.55`) of this repository and builds `cursor-magpie-bridge` directly; it no longer maintains `source.patch`. Engine upgrades update the pinned tag/commit and rebuild the five platform binaries plus `integrity.json` digests. See [docs/SYNC.md](./docs/SYNC.md).
 - **Cross-references**: this README, the plugin README, and `THIRD_PARTY_NOTICES.md` link to each other.
 
 ## License and acknowledgements

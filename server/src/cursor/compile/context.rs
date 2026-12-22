@@ -261,29 +261,29 @@ fn expects_request_context(request: &pb::AgentRunRequest) -> bool {
 /// How the MCP meta-tool catalogue is rendered into request context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpCatalogMode {
-    /// Full tool descriptions and input schemas. The default for root runs.
+    /// Full tool descriptions and input schemas. Used while the catalogue
+    /// stays below the compact threshold.
     Full,
-    /// Server identifier, tool name, and a one-line purpose only. A subagent
-    /// with a large catalogue fetches parameters on demand through
-    /// `GetMcpTools`, which keeps the fixed request-context message small.
+    /// Server identifier, tool name, and a one-line purpose only. A run with
+    /// a large catalogue fetches parameters on demand through `GetMcpTools`,
+    /// which keeps the fixed request-context message small (issue #55).
     Compact,
 }
 
-/// Full-catalogue size above which a subagent switches to compact rendering.
+/// Full-catalogue size above which a run switches to compact rendering.
 pub const MCP_CATALOG_COMPACT_TOKENS: u64 = 8_000;
 
 /// Maximum length of a tool's purpose line in compact mode.
 const MCP_COMPACT_DESCRIPTION_CHARS: usize = 120;
 
-/// Chooses the catalogue rendering for one request. Root runs and small
-/// catalogues keep the full render. The `enabled` flag is not required:
-/// clients that send the meta-tool catalogue do not all set it, and a
-/// subagent whose catalogue alone overflows the budget cannot recover any
-/// other way.
-pub fn mcp_catalog_mode(is_subagent: bool, context: &pb::RequestContext) -> McpCatalogMode {
-    if !is_subagent {
-        return McpCatalogMode::Full;
-    }
+/// Chooses the catalogue rendering for one request. Root runs and subagents
+/// alike switch to the compact catalogue once the full render exceeds the
+/// threshold: the request-context message survives compaction, so a large
+/// inline catalogue alone can exhaust the budget and fail every compaction.
+/// The `enabled` flag is not required: clients that send the meta-tool
+/// catalogue do not all set it, and a run whose catalogue alone overflows the
+/// budget cannot recover any other way.
+pub fn mcp_catalog_mode(context: &pb::RequestContext) -> McpCatalogMode {
     if mcp_catalog_tokens(context) <= MCP_CATALOG_COMPACT_TOKENS {
         return McpCatalogMode::Full;
     }
@@ -338,6 +338,9 @@ pub fn compile_context(
         .map(|skill| skill.content.as_str())
         .filter(|content| !content.is_empty())
         .collect::<HashSet<_>>();
+    // Identical rules repeat in multi-repo workspaces; render each unique body
+    // once (issue #55) while keeping the client's original order.
+    let mut seen_rules = HashSet::new();
     let mut rules = context
         .rules
         .iter()
@@ -347,12 +350,14 @@ pub fn compile_context(
                 && !is_skill_rule(rule)
                 && !skill_contents.contains(rule.content.as_str())
         })
+        .filter(|rule| seen_rules.insert(rule.content.trim()))
         .map(|rule| format!("<user_rule>\n{}\n</user_rule>", rule.content))
         .collect::<Vec<_>>();
     rules.extend(
         context
             .cloud_rule
             .iter()
+            .filter(|rule| seen_rules.insert(rule.trim()))
             .map(|rule| format!("<user_rule>\n{rule}\n</user_rule>")),
     );
     if !rules.is_empty() {
@@ -797,7 +802,7 @@ mod tests {
     #[test]
     fn compact_mode_omits_schemas_and_points_to_get_mcp_tools() {
         let context = catalog(100);
-        assert_eq!(mcp_catalog_mode(true, &context), McpCatalogMode::Compact);
+        assert_eq!(mcp_catalog_mode(&context), McpCatalogMode::Compact);
 
         let compact = compile_context(&context, "2026-12-04", McpCatalogMode::Compact);
         assert!(!compact.contains("<input_schema>"));
@@ -811,16 +816,20 @@ mod tests {
     }
 
     #[test]
-    fn catalog_mode_keeps_full_render_for_root_or_small_catalogs() {
+    fn large_catalogs_compact_for_root_and_small_catalogs_stay_full() {
         let large = catalog(100);
-        assert_eq!(mcp_catalog_mode(false, &large), McpCatalogMode::Full);
-        assert_eq!(mcp_catalog_mode(true, &catalog(1)), McpCatalogMode::Full);
+        assert_eq!(mcp_catalog_mode(&large), McpCatalogMode::Compact);
+        assert_eq!(mcp_catalog_mode(&catalog(1)), McpCatalogMode::Full);
+        assert_eq!(
+            mcp_catalog_mode(&pb::RequestContext::default()),
+            McpCatalogMode::Full
+        );
 
-        // The client's `enabled` flag is not the switch: a subagent whose
-        // catalogue exceeds the threshold must compact regardless.
+        // The client's `enabled` flag is not the switch: a catalogue that
+        // exceeds the threshold must compact regardless.
         let mut unset_flag = large;
         unset_flag.mcp_meta_tool_options.as_mut().unwrap().enabled = false;
-        assert_eq!(mcp_catalog_mode(true, &unset_flag), McpCatalogMode::Compact);
+        assert_eq!(mcp_catalog_mode(&unset_flag), McpCatalogMode::Compact);
     }
 
     #[test]
@@ -836,6 +845,98 @@ mod tests {
             crate::model::estimate_text_tokens(&compact) < 20_000,
             "the compact catalogue must leave room in a 244.8K budget"
         );
-        assert_eq!(mcp_catalog_mode(true, &context), McpCatalogMode::Compact);
+        assert_eq!(mcp_catalog_mode(&context), McpCatalogMode::Compact);
+    }
+
+    #[test]
+    fn root_catalog_with_hundreds_of_large_schemas_compacts() {
+        // Issue #55: a root run carried 481 MCP tools with ~1.7M characters of
+        // inline schemas (one 207-tool server alone ~1.3M), which no
+        // compaction could shrink because request-context is retained.
+        let big_tool = |name: &str| {
+            pb::McpToolDescriptor {
+            tool_name: name.into(),
+            description: Some(format!("{name} first line purpose\nsecond line detail")),
+            input_schema_json: Some(format!(
+                "{{\"type\":\"object\",\"properties\":{{\"value\":{{\"type\":\"string\",\"description\":\"{}\"}}}}}}",
+                "x".repeat(6_000)
+            )),
+            ..Default::default()
+        }
+        };
+        let context = pb::RequestContext {
+            mcp_meta_tool_options: Some(pb::McpMetaToolOptions {
+                enabled: true,
+                mcp_descriptors: vec![
+                    pb::McpDescriptor {
+                        server_name: "large-server".into(),
+                        server_identifier: "large-server".into(),
+                        tools: (0..207)
+                            .map(|index| big_tool(&format!("large_{index}")))
+                            .collect(),
+                        ..Default::default()
+                    },
+                    pb::McpDescriptor {
+                        server_name: "rest-server".into(),
+                        server_identifier: "rest-server".into(),
+                        tools: (0..274)
+                            .map(|index| big_tool(&format!("rest_{index}")))
+                            .collect(),
+                        ..Default::default()
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(mcp_catalog_mode(&context), McpCatalogMode::Compact);
+        let full = compile_context(&context, "2026-12-22", McpCatalogMode::Full);
+        let compact = compile_context(&context, "2026-12-22", McpCatalogMode::Compact);
+        assert!(
+            full.len() > 1_000_000,
+            "the full catalogue must reproduce the blow-up"
+        );
+        assert!(
+            crate::model::estimate_text_tokens(&compact) < 20_000,
+            "481 compact entries must fit comfortably in a 180K budget"
+        );
+        assert!(!compact.contains("<input_schema>"));
+        assert!(compact.contains("GetMcpTools"));
+        assert!(compact.contains("large_206"));
+        assert!(compact.contains("rest_273"));
+    }
+
+    #[test]
+    fn duplicate_rules_render_once_in_client_order() {
+        let mut context = pb::RequestContext {
+            rules: vec![rule("shared rule"), rule("shared rule"), rule("other rule")],
+            non_file_rules: vec![rule("shared rule"), rule("  shared rule  ")],
+            cloud_rule: Some("shared rule".into()),
+            ..Default::default()
+        };
+        let text = compile_context(&context, "2026-12-22", McpCatalogMode::Full);
+        assert_eq!(
+            text.matches("<user_rule>\nshared rule\n</user_rule>")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("<user_rule>\nother rule\n</user_rule>")
+                .count(),
+            1
+        );
+        assert_eq!(text.matches("<user_rule>").count(), 2);
+        let shared = text.find("shared rule").unwrap();
+        let other = text.find("other rule").unwrap();
+        assert!(shared < other, "unique rules keep the client's order");
+
+        context.cloud_rule = Some("cloud rule".into());
+        let with_cloud = compile_context(&context, "2026-12-22", McpCatalogMode::Full);
+        assert_eq!(
+            with_cloud
+                .matches("<user_rule>\ncloud rule\n</user_rule>")
+                .count(),
+            1
+        );
+        assert_eq!(with_cloud.matches("<user_rule>").count(), 3);
     }
 }

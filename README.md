@@ -12,7 +12,7 @@
 
 同时，它也是 `magpie-agent-cursor-bridge-enhanced` 插件的**底层引擎**：插件固定引用本仓库的引擎版本，直接克隆源码并构建 `cursor-magpie-bridge`，不再对上游打补丁。两个仓库是**独立项目 + 下游消费者**的关系，本仓库不依赖插件即可使用。
 
-当前同步基线：上游 `v1.0.1`（`2068ab2`），归档 HEAD `31e9f5c`；增强引擎版本 **0.2.54**（桌面端 1.0.6；插件 0.3.11 固定 `engine-0.2.54`）。
+当前同步基线：上游 `v1.0.1`（`2068ab2`），归档 HEAD `31e9f5c`；增强引擎版本 **0.2.55**（桌面端 1.0.6；插件 0.3.11 固定 `engine-0.2.55`）。
 
 ## 二、独立运行与下游消费
 
@@ -39,7 +39,7 @@ Cursor / Grok Build（Cursor）
         │ BidiAppend / RunSSE（HTTPS，经本机代理）
         ▼
 magpie-agent-cursor-bridge-enhanced（Node 插件）
-        │ 固定引用本仓库的 engine-0.2.54，直接克隆源码构建
+        │ 固定引用本仓库的 engine-0.2.55，直接克隆源码构建
         │ connection.json + CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* 环境
         ▼
 cursor-magpie-bridge（本仓库的无头入口）
@@ -71,9 +71,10 @@ Magpie 网关 → 模型服务商
 | 5 | 完成通知幂等 | 客户端在未收到 run 流时按同一 tool call id 反复上报（实测 5 次 / 5 分钟） | 批内结构先校验、入队后才记录去重槽；按 `conversation_id + tool_call_id` 做 5 分钟去重；重复请求正常结束自己的 RunSSE |
 | 6 | 无头运行 | 上游入口面向桌面端，会写 Cursor 设置/账号态 | 新增 `cursor-magpie-bridge` 无头入口：仅本地 TLS 代理 + 后端服务，stdout 事件、stdin 守护、目录热更新、端口复用 |
 | 7 | 模型目录 / Statsig | 未登录 Cursor 时上游 Statsig 401；模型菜单混入订阅模型；Auto 视图不可控 | `LocalCatalogOnly` 只发布本地目录并隐藏 Auto；可选合并官方目录；djb2 修正为 `hash*31+charCode` 十进制；合并失败降级本地目录 |
-| 8 | MCP 大目录 | 子代理携带数百个 MCP 工具时，固定 request-context 超出预算 | 子代理目录超过约 8000 tokens 时改用紧凑渲染（去 schema，引导 `GetMcpTools` 按需取参）；投影层只保留最新一份 request-context |
+| 8 | MCP 大目录 | 根运行或子代理携带数百个 MCP 工具时，固定 request-context 超出预算、压缩无法收敛 | 根运行与子代理目录超过约 8000 tokens 时改用紧凑渲染（去 schema，引导 `GetMcpTools` 按需取参；缺少该工具的 mode 自动补工具定义）；规则内容去重；投影层只保留最新一份 request-context |
 | 9 | Linux 无 root 信任 | 上游只认系统锚点，Linux 安装需要 root | 同时接受 Cursor `argv.json` 与安装器写入的 NSS 指纹；vendored OpenSSL 支持交叉编译 |
 | 10 | 轻量模式 | `bridge.db` 持续增长，磁盘敏感场景需要“只转发” | 单连接内存 SQLite + 观测明细 / trace 关闭，仅保留 error 级日志；只保留核心转发与压缩锚点；端口从 `CURSOR_BRIDGE_PROXY_PORT` 复用；不写任何磁盘会话 |
+| 11 | 默认 Context 档位 | 模型声明 1M 窗口，但未手动选档时目录默认变体仍为 200K，压缩预算只有 180K | 目录默认变体跟随模型声明的上下文窗口（1M → `1m`、500K → `500k`、自定义窗口用数值，未声明保持 `200k`）；手动选档仍以请求参数为准 |
 
 ## 四、快速开始
 
@@ -224,7 +225,7 @@ cargo test -p cursor-server
 - **唯一基准**：`$HOME/Code/tools/cursor-byok`（归档版，只读）；不要在其中直接修改。
 - **改动落点**：本仓库。引擎改动、格式化、锁文件更新都在这里提交。
 - **独立发布**：本仓库按自身版本发布；归档基准只用于差异比较，不是运行时依赖。
-- **下游插件**：`magpie-agent-cursor-bridge-enhanced` 直接克隆本仓库的固定标签（`engine-0.2.54`）并构建 `cursor-magpie-bridge`，不再维护 `source.patch`。引擎升级时，插件更新固定标签/commit、重建五平台二进制与 `integrity.json` 摘要。详见 [docs/SYNC.md](./docs/SYNC.md)。
+- **下游插件**：`magpie-agent-cursor-bridge-enhanced` 直接克隆本仓库的固定标签（`engine-0.2.55`）并构建 `cursor-magpie-bridge`，不再维护 `source.patch`。引擎升级时，插件更新固定标签/commit、重建五平台二进制与 `integrity.json` 摘要。详见 [docs/SYNC.md](./docs/SYNC.md)。
 - **相互引用**：本仓库 README 与插件仓库 README、`THIRD_PARTY_NOTICES.md` 互相链接，便于从任一端找到引擎源码与消费方。
 
 ## 十、许可证与致谢

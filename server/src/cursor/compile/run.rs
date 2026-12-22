@@ -191,8 +191,7 @@ pub(crate) async fn prepare(
             "Auto-Review enabled for Cursor run"
         );
     }
-    let mcp_mode =
-        context::mcp_catalog_mode(request.subagent_type_name.is_some(), &request_context);
+    let mcp_mode = context::mcp_catalog_mode(&request_context);
     // Compact rendering is a projection detail: the persisted request-context
     // message is never rewritten, only the model-facing copy is replaced.
     let request_context_override = (mcp_mode == context::McpCatalogMode::Compact)
@@ -260,6 +259,19 @@ pub(crate) async fn prepare(
     )?;
     if subagents_disabled {
         checkpoint_prompt.tools.retain(|tool| tool.name != "Task");
+    }
+    // Compact catalogues tell the model to fetch schemas through `GetMcpTools`.
+    // Modes whose manifest omits that tool (Ask/Plan/Debug/Multitask) receive
+    // its built-in definition for this run so the guidance stays actionable.
+    if mcp_mode == context::McpCatalogMode::Compact
+        && !checkpoint_prompt
+            .tools
+            .iter()
+            .any(|tool| tool.name == "GetMcpTools")
+    {
+        if let Some(tool) = compiler.builtin_tool("GetMcpTools") {
+            checkpoint_prompt.tools.push(tool);
+        }
     }
     let prompt = if compacting {
         compiler.prompt_spec(Mode::Compaction, &model, &[], false)?

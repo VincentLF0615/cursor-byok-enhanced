@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.54**，对应插件 `0.3.11`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.55**，对应插件 `0.3.11`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -15,7 +15,8 @@
 | 无头入口 | 新增 `cursor-magpie-bridge` 二进制、目录热更新、CA 初始化、生命周期 | `bin/cursor-magpie-bridge.rs`、`config.rs`、`local_app/mod.rs` |
 | Statsig / 目录 | 后台任务 gate、agent host gate、djb2 十进制、`LocalCatalogOnly`、Auto 隐藏、合并降级 | `cursor/services/analytics.rs`、`cursor/services/model_catalog.rs` |
 | 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、跨 transport 转发与上下文注入重定向、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
-| MCP 大目录 | 子代理超过 8,000 tokens 时紧凑渲染；投影只保留最新 request-context | `cursor/compile/context.rs`、`model/projection.rs`、`run/engine.rs` |
+| MCP 大目录 | 根运行与子代理超过 8,000 tokens 时紧凑渲染（缺 `GetMcpTools` 的 mode 自动补工具定义）；规则去重；投影只保留最新 request-context | `cursor/compile/context.rs`、`cursor/compile/run.rs`、`cursor/prompting/compiler.rs`、`model/projection.rs`、`run/engine.rs` |
+| 模型上下文档位 | 默认 Context 档位跟随模型声明的上下文窗口（1M → `1m`，自定义窗口用数值）；规则内容重复去重 | `cursor/services/model_catalog.rs`、`cursor/compile/context.rs` |
 | 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边 | `store/models.rs`、`store/sqlite.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
 | Linux | 用户级证书信任判定；vendored OpenSSL | `local_app/ca/mod.rs`、`server/Cargo.toml`、`Cargo.lock` |
 
@@ -197,7 +198,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.54
+  --version          → 输出 0.2.55
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -217,7 +218,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.54`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.55`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -296,6 +297,17 @@ Cursor 客户端称该哈希为 `djb2`，但实际算法是 `hash * 31 + charCod
 ### 3.6 短名只动渲染层
 
 `short_name()` 取 `name` 第一个 ` · ` 之前的部分，避免 Magpie 的 `模型名 · 路由组/提供商` 变成三段长名。`display_name` 之外的两个字段不动：`tooltip_data` 仍为 `Magpie / <id>`，`model_id` 参与哈希与路由，保持原值。
+
+### 3.7 默认 Context 档位跟随模型声明窗口（issue #55，0.2.55）
+
+**现象**：模型在 `effective.json` 与 `model_configs` 声明 `context = 1,000,000`，但模型选择器未手动调整 Context 档位时，日志解析为 `context=200000`，压缩预算仅 180K。
+
+**机制**（`cursor/services/model_catalog.rs`）：
+
+- `DEFAULT_CONTEXT = "200k"` 原先对所有模型固定，`is_default_max_config` / `is_default_non_max_config` 与显示名后缀都按它判断；客户端默认变体因此发送 `context=200k`，`compile/model.rs` 解析后 `configuration.rs::configure()` 以请求参数优先，覆盖了 DB 的 1,000,000。
+- 新增 `default_context_value(context_window_tokens)`：与标准档位（`200k` / `356k` / `500k` / `800k` / `1m`）精确匹配时取该档（1M → `1m`、500K → `500k`），不在标准档位内时取 `context_options()` 追加的自定义数值字符串（如 `128000`），未声明窗口时保持 `200k`。
+- `model_variants()` / `model_variant()` 接收每模型的默认档位：`is_default_*` 只标在「默认档位 + `high` + 非 Fast」变体上，默认变体的显示名不带档位后缀，其余档位照常展示 200K / 1M 等后缀；`available_plugin_model()` 无声明窗口，仍以 `200k` 为默认。
+- 用户手动选择其他 Context 档位仍以请求参数为准，`configure()` 的「请求优先」语义不变。
 
 ---
 
@@ -429,11 +441,14 @@ is_background =
 
 `compile/context.rs`：
 
-- 仅当 `subagent_type_name.is_some()` 且完整 MCP 目录估算超过 `MCP_CATALOG_COMPACT_TOKENS = 8_000` 时进入 Compact；
+- 完整 MCP 目录估算超过 `MCP_CATALOG_COMPACT_TOKENS = 8_000` 时进入 Compact（根运行与子代理相同；不再仅限子代理，issue #55）；
 - Compact 输出 server 标识、工具名与首行用途（最多 120 字符），省略 `<input_schema>` 与 `<definition_path>`；
 - 引导模型先调用 `GetMcpTools` 获取参数 schema，再调用 `CallMcpTool`；
-- 根运行与小目录保持 Full 渲染；
+- 小目录保持 Full 渲染；
+- `compile/run.rs` 在 Compact 运行的 prompt 工具集缺少 `GetMcpTools` 时（Ask / Plan / Debug / Multitask 的静态清单未声明该工具），从内置工具目录补入 `GetMcpTools` 定义，保证精简引导可执行；普通运行的工具清单与 `prefix_stability` 摘要不变；
 - 客户端不一定会设置 `enabled` 标志，阈值判断不依赖它。
+
+**issue #55 场景**：根会话声明 481 个 MCP 工具、约 1.9MB `request-context`（其中 `<mcp_meta_tools>` 1.69MB、单工具完整 `input_schema` 约 32 万 tokens），达到 200K 档位预算 180K 上限后压缩无法收敛。紧凑渲染把目录降到名称 + 120 字符用途，`request-context` 投影远低于预算，同时旧会话通过 `request_context_override` 直接替换投影文本。
 
 ### 5.2 投影只保留最新请求上下文
 
@@ -441,8 +456,12 @@ is_background =
 
 - 模型输入中只保留**最新一条** `request-context:*` 消息；
 - 可选的 `request_context_override` 只替换模型面对的那一份文本（紧凑目录），用于预算与压缩校验；
-- 持久化的消息不被改写，旧目录不会反复进入后续回合；
+- 持久化的旧消息不被改写，旧目录不会反复进入后续回合；
 - `RunEngine` 在普通投影、压缩替换与预算校验三处统一使用该投影。
+
+### 5.3 规则内容去重（issue #55，0.2.55）
+
+多仓库工作区会把内容完全相同的规则在 `rules` / `non_file_rules` / `cloud_rule` 中重复下发 2~5 次。`compile_context()` 现按 `trim()` 后内容去重并保持客户端顺序，空内容与 skill 内容过滤规则不变，避免重复 `<user_rule>` 抬高固定的 request-context 底噪。
 
 ---
 
