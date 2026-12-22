@@ -116,6 +116,8 @@ struct AvailableModel {
     variants: Vec<ModelVariant>,
     #[prost(string, repeated, tag = "36")]
     legacy_slugs: Vec<String>,
+    #[prost(string, repeated, tag = "37")]
+    id_aliases: Vec<String>,
     #[prost(int32, optional, tag = "38")]
     named_model_section_index: Option<i32>,
     #[prost(string, optional, tag = "41")]
@@ -558,6 +560,7 @@ pub async fn available_models(
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let models = registry.store().models().await?;
+    let aliases = registry.store().model_aliases().await?;
     let plugin_models = match registry.plugins() {
         Some(plugins) => plugins.configured_models().await,
         None => Vec::new(),
@@ -567,7 +570,18 @@ pub async fn available_models(
         plugin_model_count = plugin_models.len(),
         "appending BYOK models to Cursor AvailableModels"
     );
-    let mut available_models = models.iter().map(available_model).collect::<Vec<_>>();
+    let mut available_models = models
+        .iter()
+        .map(|model| {
+            available_model(
+                model,
+                aliases
+                    .get(&model.model_hash)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            )
+        })
+        .collect::<Vec<_>>();
     available_models.extend(plugin_models.iter().map(available_plugin_model));
     let local = AvailableModelsAddition {
         model_names: models
@@ -873,7 +887,7 @@ fn unary_payload(body: &Bytes) -> Result<(bool, Bytes)> {
     }
 }
 
-fn available_model(model: &ModelConfig) -> AvailableModel {
+fn available_model(model: &ModelConfig, aliases: &[String]) -> AvailableModel {
     let contexts = context_options(model.context_window_tokens);
     let tooltip = model_tooltip(model);
     let variants = model_variants(
@@ -908,6 +922,7 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
         parameter_definitions: model_parameters(&contexts, true),
         variants,
         legacy_slugs,
+        id_aliases: aliases.to_vec(),
         named_model_section_index: Some(1),
         vendor_name: Some("cursor".into()),
         vendor: Some(AvailableModelVendor {
@@ -1146,6 +1161,7 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
         parameter_definitions: model_parameters(&contexts, true),
         variants,
         legacy_slugs,
+        id_aliases: Vec::new(),
         named_model_section_index: Some(1),
         vendor_name: Some(model.provider_type.clone()),
         vendor: Some(AvailableModelVendor {
@@ -1232,9 +1248,23 @@ mod tests {
         // Cursor/Grok Build only offers Run Mode "Auto-Review" when a model in
         // AvailableModels declares supports_smart_mode_classifier (tag 45).
         assert_eq!(
-            available_model(&model()).supports_smart_mode_classifier,
+            available_model(&model(), &[]).supports_smart_mode_classifier,
             Some(true)
         );
+    }
+
+    #[test]
+    fn available_model_exposes_route_identity_display_name_and_aliases() {
+        let model = model();
+        let renamed = ModelConfig {
+            display_name: "Renamed".into(),
+            ..model.clone()
+        };
+        let available = available_model(&renamed, &["legacy-hash".into()]);
+        assert_eq!(available.name, "local-model-hash");
+        assert_eq!(available.client_display_name.as_deref(), Some("Renamed"));
+        assert_eq!(available.id_aliases, vec!["legacy-hash".to_string()]);
+        assert_eq!(available_model(&model, &[]).name, available.name);
     }
 
     #[test]
@@ -1335,7 +1365,7 @@ mod tests {
         let polled = AtomicBool::new(false);
         let local = AvailableModelsAddition {
             model_names: vec!["local-model-hash".into()],
-            models: vec![available_model(&model())],
+            models: vec![available_model(&model(), &[])],
             ..Default::default()
         }
         .with_local_picker(true)

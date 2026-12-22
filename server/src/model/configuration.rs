@@ -172,6 +172,19 @@ impl ModelConfig {
         )
     }
 
+    /// Route identity of a stored model configuration. Equals `model_hash`
+    /// for rows stored after display names became presentation-only.
+    pub fn route_hash(&self) -> Result<String> {
+        let request_url = self.request_url()?;
+        Ok(route_hash(&RouteIdentity {
+            request_url,
+            model_id: &self.model_id,
+            api_key: &self.api_key,
+            model_type: self.model_type,
+            openai_endpoint: &self.openai_endpoint,
+        }))
+    }
+
     pub fn max_output_tokens(&self) -> Option<u64> {
         match self.model_type {
             ModelType::OpenAi => self.max_completion_tokens,
@@ -289,7 +302,51 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
     Ok(normalized)
 }
 
+struct RouteIdentity<'a> {
+    request_url: String,
+    model_id: &'a str,
+    api_key: &'a str,
+    model_type: ModelType,
+    openai_endpoint: &'a str,
+}
+
+fn route_hash(identity: &RouteIdentity<'_>) -> String {
+    let mut parts = vec![
+        identity.request_url.clone(),
+        identity.model_id.to_owned(),
+        identity.api_key.to_owned(),
+    ];
+    if identity.model_type == ModelType::OpenAi {
+        parts.push(identity.openai_endpoint.to_owned());
+    }
+    let digest = Sha256::digest(parts.join("\n").as_bytes());
+    hex::encode(&digest[..8])
+}
+
+/// Stable Cursor selection identity: request route and credentials only.
+/// Display names, tooltips and groups are presentation fields and must not
+/// change the identifier stored by old conversations.
 pub fn model_hash(input: &ModelConfigInput) -> Result<String> {
+    let normalized = normalize_model_input(input)?;
+    let request_url = resolve_request_url(
+        normalized.model_type,
+        &normalized.base_url,
+        &normalized.openai_endpoint,
+        normalized.use_full_url,
+    )?;
+    Ok(route_hash(&RouteIdentity {
+        request_url,
+        model_id: &normalized.model_id,
+        api_key: &normalized.api_key,
+        model_type: normalized.model_type,
+        openai_endpoint: &normalized.openai_endpoint,
+    }))
+}
+
+/// The hash produced by builds before display names were removed from the
+/// identity. Used only to register compatibility aliases for existing
+/// conversations and persisted catalogues.
+pub fn legacy_model_hash(input: &ModelConfigInput) -> Result<String> {
     let normalized = normalize_model_input(input)?;
     let request_url = resolve_request_url(
         normalized.model_type,
@@ -544,6 +601,71 @@ mod tests {
         assert_eq!(
             normalized.anthropic_thinking_effort.as_deref(),
             Some("high")
+        );
+    }
+
+    #[test]
+    fn display_name_does_not_change_model_identity() {
+        let mut first = anthropic_input(None);
+        first.display_name = "Alpha".into();
+        let mut renamed = first.clone();
+        renamed.display_name = "Beta".into();
+        renamed.tooltip_data = "Beta tooltip".into();
+        assert_eq!(model_hash(&first).unwrap(), model_hash(&renamed).unwrap());
+        assert_ne!(
+            legacy_model_hash(&first).unwrap(),
+            legacy_model_hash(&renamed).unwrap()
+        );
+
+        let mut other_route = first.clone();
+        other_route.base_url = "http://127.0.0.1:9999/v1".into();
+        assert_ne!(
+            model_hash(&first).unwrap(),
+            model_hash(&other_route).unwrap()
+        );
+
+        let mut other_model = first.clone();
+        other_model.model_id = "probe/other".into();
+        assert_ne!(
+            model_hash(&first).unwrap(),
+            model_hash(&other_model).unwrap()
+        );
+
+        let mut other_key = first.clone();
+        other_key.api_key = "other-test-key".into();
+        assert_ne!(model_hash(&first).unwrap(), model_hash(&other_key).unwrap());
+
+        let mut openai = json!({
+            "display_name": "Probe",
+            "type": "openai",
+            "base_url": "http://127.0.0.1:3425/v1",
+            "api_key": "test-only",
+            "tooltip_data": "Magpie / probe",
+            "model_id": "probe/model"
+        });
+        let responses = serde_json::from_value::<ModelConfigInput>(openai.clone()).unwrap();
+        openai["openai_endpoint"] = json!("/v1/chat/completions");
+        let chat = serde_json::from_value::<ModelConfigInput>(openai).unwrap();
+        assert_ne!(model_hash(&responses).unwrap(), model_hash(&chat).unwrap());
+    }
+
+    #[test]
+    fn legacy_model_hash_matches_the_pre_fix_bridge_identity() {
+        let input: ModelConfigInput = serde_json::from_value(json!({
+            "display_name": "Alpha",
+            "group_name": "Magpie",
+            "type": "openai",
+            "base_url": "http://127.0.0.1:3425/v1",
+            "api_key": "test-key",
+            "tooltip_data": "Magpie / p/a",
+            "model_id": "p/a"
+        }))
+        .unwrap();
+        // Captured from the 0.2.51 bridge binary for this exact catalogue input.
+        assert_eq!(legacy_model_hash(&input).unwrap(), "333565696cdea348");
+        assert_ne!(
+            model_hash(&input).unwrap(),
+            legacy_model_hash(&input).unwrap()
         );
     }
 

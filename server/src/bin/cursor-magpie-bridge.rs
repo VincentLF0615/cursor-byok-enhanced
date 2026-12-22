@@ -111,7 +111,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
                 "context_window_tokens":m.context.filter(|v| *v > 0),
-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.51"}
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.52"}
             });
             if let Some(endpoint) = openai_endpoint {
                 value["openai_endpoint"] = json!(endpoint);
@@ -182,11 +182,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.51");
+        println!("0.2.52");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.51\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.52\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -370,6 +370,24 @@ mod tests {
         assert_eq!(parsed.inputs[0].base_url, "http://127.0.0.1:3425/v1");
         assert_eq!(parsed.inputs[0].api_key, "test-only");
     }
+    #[test]
+    fn renaming_display_name_preserves_model_identity() {
+        let mut first = config();
+        first["model"] = json!("p/a");
+        first["models"] = json!([{"id": "p/a", "name": "Alpha"}]);
+        let mut renamed = first.clone();
+        renamed["models"] = json!([{"id": "p/a", "name": "Beta"}]);
+        let alpha = catalogue(&serde_json::to_vec(&first).unwrap()).unwrap();
+        let beta = catalogue(&serde_json::to_vec(&renamed).unwrap()).unwrap();
+        assert_eq!(alpha.inputs[0].display_name, "Alpha");
+        assert_eq!(beta.inputs[0].display_name, "Beta");
+        assert_eq!(
+            cursor_server::model::model_hash(&alpha.inputs[0]).unwrap(),
+            cursor_server::model::model_hash(&beta.inputs[0]).unwrap()
+        );
+        assert_eq!(alpha.default_model_hash, beta.default_model_hash);
+    }
+
     #[test]
     fn anthropic_endpoint_opts_out_of_the_xhigh_default() {
         let mut c = config();

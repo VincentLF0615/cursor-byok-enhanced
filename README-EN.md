@@ -41,7 +41,7 @@ Cursor / Grok Build (Cursor)
         │ BidiAppend / RunSSE over an HTTPS proxy
         ▼
 magpie-agent-cursor-bridge-enhanced (Node plugin)
-        │ pins engine-0.2.51 and clones this repository directly
+        │ pins engine-0.2.52 and clones this repository directly
         │ connection.json + CURSOR_BYOK_DATA_DIR / CURSOR_BRIDGE_* environment
         ▼
 cursor-magpie-bridge (this repository's headless entrypoint)
@@ -220,7 +220,7 @@ Upstream CI (`.github/workflows/ci.yml`) runs fmt, clippy, and tests for the who
 - **Baseline**: `$HOME/Code/tools/cursor-byok` (archived, read-only). Never edit it in place.
 - **Changes land here.** Engine changes, formatting, and lockfile updates are committed in this repository.
 - **Independent releases**: this repository releases on its own version line; the archive is a comparison baseline, not a runtime dependency.
-- **Downstream plugin**: `magpie-agent-cursor-bridge-enhanced` clones a pinned tag (`engine-0.2.51`) of this repository and builds `cursor-magpie-bridge` directly; it no longer maintains `source.patch`. Engine upgrades update the pinned tag/commit and rebuild the five platform binaries plus `integrity.json` digests. See [docs/SYNC.md](./docs/SYNC.md).
+- **Downstream plugin**: `magpie-agent-cursor-bridge-enhanced` clones a pinned tag (`engine-0.2.52`) of this repository and builds `cursor-magpie-bridge` directly; it no longer maintains `source.patch`. Engine upgrades update the pinned tag/commit and rebuild the five platform binaries plus `integrity.json` digests. See [docs/SYNC.md](./docs/SYNC.md).
 - **Cross-references**: this README, the plugin README, and `THIRD_PARTY_NOTICES.md` link to each other.
 
 ## License and acknowledgements

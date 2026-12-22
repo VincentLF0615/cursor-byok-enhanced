@@ -1,10 +1,16 @@
 //! Persists model and provider configuration.
-use std::{collections::HashSet, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+};
 
 use sqlx::{Row, Sqlite, Transaction};
 
 use crate::{
-    model::{model_hash, normalize_model_input, ModelConfig, ModelConfigInput, ModelType},
+    model::{
+        legacy_model_hash, model_hash, normalize_model_input, ModelConfig, ModelConfigInput,
+        ModelType,
+    },
     Error, Result,
 };
 
@@ -23,6 +29,10 @@ impl Store {
     /// Replace the catalogue in the dedicated bridge database atomically. An
     /// empty slice is valid: the bridge starts in standby before Magpie has
     /// any provider model, and later hot-loads the catalogue.
+    ///
+    /// Rows are keyed by the route-only `model_hash`, while identifiers
+    /// persisted by older builds (which hashed the display name too) are kept
+    /// in `model_aliases` so existing conversations keep resolving.
     pub async fn replace_bridge_models(&self, inputs: &[ModelConfigInput]) -> Result<()> {
         let mut hashes = HashSet::new();
         let mut normalized = Vec::new();
@@ -36,8 +46,36 @@ impl Store {
         }
         let _write = self.writes.lock().await;
         let mut transaction = self.pool.begin().await?;
+        let existing_query = format!("SELECT {MODEL_COLUMNS} FROM model_configs");
+        let existing = sqlx::query(&existing_query)
+            .fetch_all(&mut *transaction)
+            .await?
+            .into_iter()
+            .map(model_from_row)
+            .collect::<Result<Vec<_>>>()?;
+        let mut existing_aliases: HashMap<String, Vec<String>> = HashMap::new();
+        for row in sqlx::query("SELECT alias_hash, model_hash FROM model_aliases")
+            .fetch_all(&mut *transaction)
+            .await?
+        {
+            existing_aliases
+                .entry(row.try_get("model_hash")?)
+                .or_default()
+                .push(row.try_get("alias_hash")?);
+        }
+        let mut carried_aliases: HashMap<String, HashSet<String>> = HashMap::new();
+        for model in &existing {
+            let bucket = carried_aliases.entry(model.route_hash()?).or_default();
+            bucket.insert(model.model_hash.clone());
+            if let Some(aliases) = existing_aliases.get(&model.model_hash) {
+                bucket.extend(aliases.iter().cloned());
+            }
+        }
         // Calls keep their request/response bodies; removing a catalogue must not violate FK constraints.
         sqlx::query("UPDATE llm_calls SET model_hash = NULL")
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM model_aliases")
             .execute(&mut *transaction)
             .await?;
         sqlx::query("DELETE FROM model_configs")
@@ -45,7 +83,19 @@ impl Store {
             .await?;
         let now = now_ms();
         for (hash, input) in normalized {
+            let mut aliases = carried_aliases.remove(&hash).unwrap_or_default();
+            aliases.insert(legacy_model_hash(&input)?);
+            aliases.remove(&hash);
             insert_model(&mut transaction, &hash, &input, now).await?;
+            let mut aliases = aliases.into_iter().collect::<Vec<_>>();
+            aliases.sort();
+            for alias in aliases {
+                sqlx::query("INSERT INTO model_aliases(alias_hash, model_hash) VALUES(?, ?)")
+                    .bind(alias)
+                    .bind(&hash)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
         }
         transaction.commit().await?;
         Ok(())
@@ -62,7 +112,7 @@ impl Store {
             .collect()
     }
 
-    pub async fn model(&self, hash: &str) -> Result<Option<ModelConfig>> {
+    async fn model_by_hash(&self, hash: &str) -> Result<Option<ModelConfig>> {
         let query = format!("SELECT {MODEL_COLUMNS} FROM model_configs WHERE model_hash = ?");
         sqlx::query(&query)
             .bind(hash)
@@ -70,6 +120,39 @@ impl Store {
             .await?
             .map(model_from_row)
             .transpose()
+    }
+
+    /// Resolve a model by its current hash or a compatibility alias recorded
+    /// for identifiers persisted by older builds.
+    pub async fn model(&self, hash: &str) -> Result<Option<ModelConfig>> {
+        if let Some(model) = self.model_by_hash(hash).await? {
+            return Ok(Some(model));
+        }
+        let alias_target: Option<String> =
+            sqlx::query_scalar("SELECT model_hash FROM model_aliases WHERE alias_hash = ?")
+                .bind(hash)
+                .fetch_optional(&self.pool)
+                .await?;
+        match alias_target {
+            Some(target) if target != hash => self.model_by_hash(&target).await,
+            _ => Ok(None),
+        }
+    }
+
+    /// Compatibility hashes grouped by the current model hash.
+    pub async fn model_aliases(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
+        for row in
+            sqlx::query("SELECT alias_hash, model_hash FROM model_aliases ORDER BY alias_hash")
+                .fetch_all(&self.pool)
+                .await?
+        {
+            aliases
+                .entry(row.try_get("model_hash")?)
+                .or_default()
+                .push(row.try_get("alias_hash")?);
+        }
+        Ok(aliases)
     }
 
     /// Looks a model up by its Magpie catalogue id. The provider routes by
@@ -154,12 +237,23 @@ impl Store {
             .await?
             .ok_or_else(|| Error::RunNotFound(format!("model {current_hash}")))?;
         let input = normalize_model_input(input)?;
-        let next_hash = model_hash(&input)?;
+        let route_hash = model_hash(&input)?;
+        // A legacy row with the same route keeps its persisted identifier;
+        // presentation-only edits (display name, tooltip, group) never re-key it.
+        let next_hash = if current.route_hash()? == route_hash {
+            current.model_hash.clone()
+        } else {
+            route_hash
+        };
         let now = now_ms();
         let _write = self.writes.lock().await;
         let mut transaction = self.pool.begin().await?;
         if next_hash != current.model_hash {
             sqlx::query("UPDATE llm_calls SET model_hash = NULL WHERE model_hash = ?")
+                .bind(&current.model_hash)
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("DELETE FROM model_aliases WHERE model_hash = ?")
                 .bind(&current.model_hash)
                 .execute(&mut *transaction)
                 .await?;
@@ -216,6 +310,10 @@ impl Store {
         let _write = self.writes.lock().await;
         let mut transaction = self.pool.begin().await?;
         sqlx::query("UPDATE llm_calls SET model_hash = NULL WHERE model_hash = ?")
+            .bind(hash)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM model_aliases WHERE model_hash = ?")
             .bind(hash)
             .execute(&mut *transaction)
             .await?;
@@ -440,5 +538,82 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.model_hash, created.model_hash);
         assert_eq!(cleared.group_name, None);
+    }
+
+    #[tokio::test]
+    async fn display_name_round_trips_without_changing_model_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let created = store.create_model(&model_input(None)).await.unwrap();
+        let mut renamed_input = model_input(None);
+        renamed_input.display_name = "Renamed".into();
+        let renamed = store
+            .update_model(&created.model_hash, &renamed_input)
+            .await
+            .unwrap();
+        assert_eq!(renamed.model_hash, created.model_hash);
+        assert_eq!(renamed.display_name, "Renamed");
+    }
+
+    #[tokio::test]
+    async fn bridge_catalogue_registers_legacy_hashes_as_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let mut alpha = model_input(None);
+        alpha.display_name = "Alpha".into();
+        let legacy = legacy_model_hash(&alpha).unwrap();
+        let current = model_hash(&alpha).unwrap();
+        assert_ne!(legacy, current);
+
+        // Simulate a 0.2.51 database row whose primary key used the legacy hash.
+        let mut transaction = store.pool.begin().await.unwrap();
+        insert_model(&mut transaction, &legacy, &alpha, now_ms())
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        store.replace_bridge_models(&[alpha.clone()]).await.unwrap();
+        let models = store.models().await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_hash, current);
+        assert_eq!(models[0].display_name, "Alpha");
+        assert_eq!(
+            store
+                .model(&legacy)
+                .await
+                .unwrap()
+                .expect("legacy alias resolves")
+                .model_hash,
+            current
+        );
+        assert!(store
+            .model_aliases()
+            .await
+            .unwrap()
+            .get(&current)
+            .is_some_and(|aliases| aliases.contains(&legacy)));
+
+        // Renaming after the upgrade keeps the route-only hash and the alias.
+        let mut beta = alpha.clone();
+        beta.display_name = "Beta".into();
+        store.replace_bridge_models(&[beta]).await.unwrap();
+        let renamed = store.models().await.unwrap();
+        assert_eq!(renamed[0].model_hash, current);
+        assert_eq!(renamed[0].display_name, "Beta");
+        let resolved = store.model(&legacy).await.unwrap().unwrap();
+        assert_eq!(resolved.model_hash, current);
+        assert_eq!(resolved.display_name, "Beta");
     }
 }

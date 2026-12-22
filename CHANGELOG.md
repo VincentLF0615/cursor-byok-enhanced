@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.52 — 2026-12-22
+
+- **修复（issue #11：控制台修改模型显示名导致 Cursor 旧会话丢失原选模型）**：
+  - **根因**：`model_hash` 的哈希输入包含 `display_name`（`[request_url, model_id, api_key, display_name, openai_endpoint?]`）。桥接目录把控制台自定义显示名写入 `display_name`；改显示名触发目录热更新后 `model_hash` 变化，而 Cursor 用 `AvailableModel.name`（即 `model_hash`）持久化选模标识，旧会话因此报 `unknown model` 或回落到其他模型。
+  - **标识与显示名解耦**：`model_hash()` 改为仅哈希路由身份字段 `request_url + model_id + api_key (+ openai_endpoint for OpenAI)`；`display_name` / `tooltip_data` / `group_name` 成为纯展示字段，修改显示名不再改变选模标识。不同供应商或路由的同名模型仍通过 `request_url` / `model_id` / `api_key` / endpoint 区分。
+  - **旧哈希兼容别名**：新增迁移 `0012_model_aliases.sql` 的 `model_aliases` 表（`alias_hash → model_hash`）。`replace_bridge_models` 在迁移旧库或目录刷新时记录旧公式哈希（含历史显示名与 `legacy_model_hash`）；`Store::model()` 在直查未命中时按别名解析；`AvailableModels` 的本地模型通过 `id_aliases` 暴露别名；`update_model` 对同路由旧行保留原标识；删除模型时同步清理别名。目录热更新改名后主标识保持稳定、别名持续累积。
+  - **测试**：`model::configuration` 新增显示名不影响哈希、路由字段区分与 `legacy_model_hash` 历史值（`333565696cdea348`）测试；`store::models` 新增 `update_model` 改名保持标识、旧库行升级登记别名且改名后别名仍可解析测试；`services::model_catalog` 新增 `AvailableModel` 的 `name` / `client_display_name` / `id_aliases` 测试；`bin/cursor-magpie-bridge` 新增目录改名保持 `model_hash` 与 `default_model_hash` 测试；迁移版本断言更新至 12。`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿。
+  - **本机验证**：真实引擎二进制目录热更新 `Alpha → Beta` 后 `model_configs.model_hash` 保持 `24a08b0bf8f3c145`、`display_name` 更新为 `Beta`，`model_aliases` 记录旧哈希 `333565696cdea348` 与 `f323ac8db5d5c62e`；用 0.2.51 引擎生成的旧库启动 0.2.52 后旧哈希 `333565696cdea348` 保留为别名。
+- 版本号升至 0.2.52。
+
 ## 0.2.51 — 2026-12-21
 
 - **修复（issue #45：已取消/被新 generation 取代的旧代后台任务完成通知仍会启动新的模型循环，按其旧计划继续写文件/派发工具）**：
