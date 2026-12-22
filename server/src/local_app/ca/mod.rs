@@ -46,9 +46,14 @@ impl CaManager {
         self.dir.join("ca.key")
     }
 
+    fn read_key_pem(&self) -> std::io::Result<String> {
+        let bytes = fs::read(self.key_path())?;
+        read_stored_key(&self.dir, &self.key_path(), &bytes)
+    }
+
     pub fn state(&self) -> Result<CaState> {
         let cert = fs::read_to_string(self.cert_path());
-        let key = fs::read_to_string(self.key_path());
+        let key = self.read_key_pem();
         match (cert, key) {
             (Err(cert_error), Err(key_error))
                 if cert_error.kind() == std::io::ErrorKind::NotFound
@@ -72,7 +77,9 @@ impl CaManager {
 
     pub fn load(&self) -> Result<LoadedCa> {
         let cert = fs::read_to_string(self.cert_path())?;
-        let key = fs::read_to_string(self.key_path())?;
+        let key = self
+            .read_key_pem()
+            .map_err(|error| Error::Config(format!("read CA key: {error}")))?;
         Ok(LoadedCa {
             issuer: parse_issuer(&cert, &key)?,
         })
@@ -143,9 +150,52 @@ impl CaManager {
         let cert = params
             .self_signed(&key)
             .map_err(|error| Error::Config(format!("generate CA certificate: {error}")))?;
-        write_atomic(&self.key_path(), key.serialize_pem().as_bytes(), 0o600)?;
+        write_key(&self.dir, &self.key_path(), &key.serialize_pem())?;
         write_atomic(&self.cert_path(), cert.pem().as_bytes(), 0o644)?;
         Ok(())
+    }
+}
+
+fn read_stored_key(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<String> {
+    #[cfg(target_os = "windows")]
+    if windows::is_protected_key(bytes) {
+        return windows::unprotect_key(bytes).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        });
+    }
+    let pem = String::from_utf8(bytes.to_vec())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    #[cfg(target_os = "windows")]
+    if pem.contains("PRIVATE KEY") {
+        write_key(dir, path, &pem).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+        })?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (dir, path);
+    }
+    Ok(pem)
+}
+
+fn write_key(dir: &std::path::Path, path: &std::path::Path, pem: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        // Restrict the directory first so the new key inherits that ACL.
+        // Applying (OI)(CI) to the file itself drops the user's own access.
+        windows::restrict_directory(dir)?;
+        let protected = windows::protect_key(pem)?;
+        write_atomic(path, &protected, 0o600)?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dir;
+        write_atomic(path, pem.as_bytes(), 0o600)
     }
 }
 
