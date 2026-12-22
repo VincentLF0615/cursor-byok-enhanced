@@ -168,7 +168,7 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent> 
     let mut text = String::new();
     let mut thinking = String::new();
     let mut calls = Vec::new();
-    let mut replay_state = None;
+    let mut replay_state: Option<crate::model::ProviderReplayState> = None;
     for part in value
         .get("content")
         .and_then(Value::as_array)
@@ -182,12 +182,22 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent> 
             Some("reasoning") => {
                 thinking.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
                 if let Some(signature) = part.get("signature").and_then(Value::as_str) {
-                    if replay_state.is_some() {
-                        return Err(Error::Protocol(
-                            "Cursor assistant has multiple reasoning signatures".into(),
-                        ));
+                    // Long or resumed conversations can hold several signed reasoning
+                    // blocks in one assistant message. Keep one structured provider
+                    // envelope (which holds the full replay items/blocks); plain
+                    // cursor_opaque signatures are never replayed by providers, so
+                    // any later signature must not displace an envelope.
+                    let candidate = decode_replay_state(signature)?;
+                    let keep_existing = match &replay_state {
+                        None => false,
+                        Some(state) => {
+                            state.provider_kind != "cursor_opaque"
+                                || candidate.provider_kind == "cursor_opaque"
+                        }
+                    };
+                    if !keep_existing {
+                        replay_state = Some(candidate);
                     }
-                    replay_state = Some(decode_replay_state(signature)?);
                 }
             }
             Some("tool-call") => calls.push(ToolCallContent {
@@ -562,5 +572,83 @@ fn image_attachment_error(
         ),
         part_index: Some(part_number),
         image_encoding: Some(encoding),
+    }
+}
+
+#[cfg(test)]
+mod reasoning_signature_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn envelope_signature(provider_kind: &str) -> String {
+        let envelope = json!({
+            "provider_kind": provider_kind,
+            "value": {"items": [{"type": "reasoning", "id": "rs_1"}]}
+        });
+        format!(
+            "{}{}",
+            REPLAY_ENVELOPE_PREFIX,
+            STANDARD.encode(serde_json::to_vec(&envelope).unwrap())
+        )
+    }
+
+    fn decode_parts(content: Value) -> MessageContent {
+        let value = json!({"content": content});
+        decode_assistant(&value, "internal").expect("multiple signatures are accepted")
+    }
+
+    #[test]
+    fn multiple_opaque_signatures_are_accepted() {
+        let decoded = decode_parts(json!([
+            {"type": "reasoning", "text": "first", "signature": "opaque-1"},
+            {"type": "reasoning", "text": "second", "signature": "opaque-2"},
+            {"type": "text", "text": "done"}
+        ]));
+        if let MessageContent::Assistant {
+            thinking,
+            replay_state,
+            ..
+        } = decoded
+        {
+            assert_eq!(thinking, "firstsecond");
+            let state = replay_state.expect("one opaque state is kept");
+            assert_eq!(state.provider_kind, "cursor_opaque");
+            assert_eq!(state.value, Value::String("opaque-1".into()));
+        } else {
+            panic!("assistant content expected");
+        }
+    }
+
+    #[test]
+    fn structured_envelope_is_not_replaced_by_later_opaque_signature() {
+        let signature = envelope_signature("openai_responses");
+        let decoded = decode_parts(json!([
+            {"type": "reasoning", "text": "one", "signature": signature},
+            {"type": "reasoning", "text": "two", "signature": "opaque-2"}
+        ]));
+        if let MessageContent::Assistant { replay_state, .. } = decoded {
+            let state = replay_state.expect("envelope retained");
+            assert_eq!(state.provider_kind, "openai_responses");
+            assert!(state.value.get("items").is_some());
+        } else {
+            panic!("assistant content expected");
+        }
+    }
+
+    #[test]
+    fn structured_envelope_replaces_earlier_opaque_signature() {
+        let signature = envelope_signature("anthropic");
+        let decoded = decode_parts(json!([
+            {"type": "reasoning", "text": "one", "signature": "opaque-1"},
+            {"type": "reasoning", "text": "two", "signature": signature}
+        ]));
+        if let MessageContent::Assistant { replay_state, .. } = decoded {
+            assert_eq!(
+                replay_state.expect("envelope kept").provider_kind,
+                "anthropic"
+            );
+        } else {
+            panic!("assistant content expected");
+        }
     }
 }
