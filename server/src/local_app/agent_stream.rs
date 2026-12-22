@@ -25,6 +25,7 @@ use crate::{
     api::cursor::{
         bidi::{self, DecodedAppend},
         handlers::{is_local_model, route_local_append},
+        proxy::{self, CursorProxy},
     },
     cursor::{
         protocol::{
@@ -39,10 +40,12 @@ use crate::{
 pub const RUN_PATH: &str = "/agent.v1.AgentService/Run";
 
 /// Handles one `/agent.v1.AgentService/Run` request received through the MITM
-/// proxy. Returns a local streaming response for Magpie models or the rebuilt
-/// request for hudsucker to forward to the Cursor upstream.
+/// proxy. Returns a local streaming response for Magpie models, or forwards
+/// official model runs through the engine's own HTTP client (native TLS and
+/// system proxy) instead of hudsucker's webpki-only direct connector.
 pub async fn handle(
     registry: TransportRegistry,
+    proxy: CursorProxy,
     request: Request<Body>,
     original: Uri,
 ) -> RequestOrResponse {
@@ -146,15 +149,16 @@ pub async fn handle(
                 "forwarding HTTP/2 Cursor Run to Cursor upstream"
             );
         }
-        let mut parts = parts;
-        parts.uri = original;
-        let prefix = prefix.freeze();
-        let rest = body.into_data_stream();
-        let rebuilt = Body::from_stream(
-            futures_util::stream::once(async move { Ok::<Bytes, hudsucker::Error>(prefix) })
-                .chain(rest),
-        );
-        return RequestOrResponse::Request(Request::from_parts(parts, rebuilt));
+        return forward_upstream(
+            proxy,
+            parts,
+            original,
+            prefix.freeze(),
+            body,
+            &request_id,
+            seen_model.as_deref(),
+        )
+        .await;
     }
     if let Some(model_id) = seen_model.as_deref() {
         tracing::info!(
@@ -285,6 +289,93 @@ pub async fn handle(
     let receiver = handle.subscribe();
     let stream = response_stream(receiver, handle);
     RequestOrResponse::Response(connect_response(Body::from_stream(stream)))
+}
+
+/// Forwards an official-model HTTP/2 bidi Run through the engine's reqwest
+/// client. That client uses native TLS (the Windows/macOS system trust store)
+/// and the system proxy, matching HTTP/1.1 forwarding; hudsucker's built-in
+/// connector trusts only webpki roots and ignores system proxies, which broke
+/// official models on Windows with a system proxy or enterprise TLS root
+/// (issue #52). The request and response bodies stay streaming, so the bidi
+/// Connect session is preserved end to end.
+async fn forward_upstream(
+    proxy: CursorProxy,
+    parts: axum::http::request::Parts,
+    original: Uri,
+    prefix: Bytes,
+    body: Body,
+    request_id: &str,
+    model_id: Option<&str>,
+) -> RequestOrResponse {
+    let started = std::time::Instant::now();
+    let url = match proxy.resolve_upstream_url(&original) {
+        Ok(url) => url,
+        Err(error) => {
+            tracing::error!(%error, request_id, "HTTP/2 Cursor Run upstream URL rejected");
+            return error_response(StatusCode::BAD_GATEWAY);
+        }
+    };
+    let upstream_host = url.host_str().unwrap_or_default().to_owned();
+    let mut headers = parts.headers;
+    headers.remove(header::HOST);
+    headers.remove(proxy::UPSTREAM_URL_HEADER);
+    proxy::remove_hop_by_hop_headers(&mut headers);
+    let body_stream =
+        futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(prefix) }).chain(
+            body.into_data_stream()
+                .map(|item| item.map_err(std::io::Error::other)),
+        );
+    let client = match proxy.client().await {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::error!(%error, request_id, "HTTP/2 Cursor Run upstream client unavailable");
+            return error_response(StatusCode::BAD_GATEWAY);
+        }
+    };
+    let upstream = match client
+        .request(parts.method, url)
+        .headers(headers)
+        .body(reqwest::Body::wrap_stream(body_stream))
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(
+                %error,
+                request_id,
+                model_id = model_id.unwrap_or(""),
+                upstream_host = %upstream_host,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Cursor upstream HTTP/2 Run failed"
+            );
+            return error_response(StatusCode::BAD_GATEWAY);
+        }
+    };
+    let status = upstream.status();
+    let mut response_headers = upstream.headers().clone();
+    proxy::remove_hop_by_hop_headers(&mut response_headers);
+    let response_stream = upstream
+        .bytes_stream()
+        .map(|item| item.map_err(|error| hudsucker::Error::Io(std::io::Error::other(error))));
+    let mut response = Response::new(Body::from_stream(response_stream));
+    *response.status_mut() = status;
+    *response.headers_mut() = response_headers;
+    tracing::info!(
+        request_id,
+        model_id = model_id.unwrap_or(""),
+        upstream_host = %upstream_host,
+        %status,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "forwarded HTTP/2 Cursor Run to Cursor upstream"
+    );
+    RequestOrResponse::Response(response)
+}
+
+fn error_response(status: StatusCode) -> RequestOrResponse {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = status;
+    RequestOrResponse::Response(response)
 }
 
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -660,6 +751,12 @@ mod tests {
         (directory, registry, hash)
     }
 
+    fn proxy_for(registry: &TransportRegistry) -> CursorProxy {
+        CursorProxy::cursor(crate::network::NetworkClients::new(
+            registry.store().clone(),
+        ))
+    }
+
     fn run_request(request_id: &str, frame: Bytes, gzip: bool) -> (Request<Body>, Uri) {
         let uri = Uri::from_static("https://api2.cursor.sh/agent.v1.AgentService/Run");
         let mut builder = Request::builder()
@@ -698,7 +795,8 @@ mod tests {
         let (_directory, registry, hash) = registry_with_model().await;
         let frame = compressed_frame(&run_message("h2-conversation", "h2-run", &hash));
         let (request, uri) = run_request("h2-request", frame, true);
-        let response = match handle(registry.clone(), request, uri).await {
+        let proxy = proxy_for(&registry);
+        let response = match handle(registry.clone(), proxy, request, uri).await {
             RequestOrResponse::Response(response) => response,
             RequestOrResponse::Request(_) => panic!("bridge model must be served locally"),
         };
@@ -761,7 +859,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn official_model_run_stream_is_rebuilt_for_upstream() {
+    async fn official_model_run_stream_is_forwarded_through_reqwest_client() {
         let (_directory, registry, _hash) = registry_with_model().await;
         let frame = compressed_frame(&run_message(
             "official-conversation",
@@ -769,20 +867,66 @@ mod tests {
             "c4ae851b83ea7bb7",
         ));
         let raw = frame.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (captured_tx, captured_rx) = tokio::sync::oneshot::channel();
+        let captured = Arc::new(StdMutex::new(Some(captured_tx)));
+        let captured_handler = captured.clone();
+        let app = axum::Router::new().route(
+            RUN_PATH,
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let captured = captured_handler.clone();
+                    async move {
+                        if let Some(tx) = captured.lock().expect("capture lock").take() {
+                            let _ = tx.send((
+                                headers
+                                    .get("x-request-id")
+                                    .and_then(|value| value.to_str().ok())
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                body.to_vec(),
+                            ));
+                        }
+                        axum::http::Response::builder()
+                            .header(header::CONTENT_TYPE, "application/connect+proto")
+                            .body(axum::body::Body::from("upstream-reply"))
+                            .unwrap()
+                    }
+                },
+            ),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let proxy = CursorProxy::with_upstream(
+            crate::network::NetworkClients::new(registry.store().clone()),
+            format!("http://{address}"),
+        );
         let (request, uri) = run_request("official-request", frame, true);
-        let rebuilt = match handle(registry, request, uri.clone()).await {
-            RequestOrResponse::Request(request) => request,
-            RequestOrResponse::Response(_) => panic!("official model must be forwarded upstream"),
+        let response = match handle(registry, proxy, request, uri).await {
+            RequestOrResponse::Response(response) => response,
+            RequestOrResponse::Request(_) => panic!("official model must be forwarded upstream"),
         };
-        assert_eq!(rebuilt.uri(), &uri);
-        assert_eq!(rebuilt.version(), hudsucker::hyper::Version::HTTP_2);
-        let body = rebuilt
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/connect+proto")
+        );
+        let body = response
             .into_body()
             .collect()
             .await
-            .expect("collect rebuilt request body")
+            .expect("collect forwarded response body")
             .to_bytes();
-        assert_eq!(body.as_ref(), raw.as_ref());
+        assert_eq!(body.as_ref(), b"upstream-reply");
+        let (request_id, received) = captured_rx.await.expect("upstream request captured");
+        assert_eq!(request_id, "official-request");
+        assert_eq!(received, raw.as_ref());
+        server.abort();
     }
 
     #[tokio::test]
@@ -814,9 +958,10 @@ mod tests {
         };
         let frame = compressed_frame(&action);
         let (request, uri) = open_run_request("model-less-stream", vec![frame], true);
+        let proxy = proxy_for(&registry);
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            handle(registry.clone(), request, uri),
+            handle(registry.clone(), proxy, request, uri),
         )
         .await
         .expect("model-less HTTP/2 stream must not block waiting for a model");
@@ -840,7 +985,8 @@ mod tests {
             "first turn",
         ));
         let (request, uri) = open_run_request("h2-shared-request", vec![first], true);
-        let first_response = handle(registry.clone(), request, uri.clone()).await;
+        let first_response =
+            handle(registry.clone(), proxy_for(&registry), request, uri.clone()).await;
         let first_body = match first_response {
             RequestOrResponse::Response(response) => response.into_body(),
             RequestOrResponse::Request(_) => panic!("bridge model must be served locally"),
@@ -905,7 +1051,7 @@ mod tests {
             "second turn",
         ));
         let (request, uri) = open_run_request("h2-shared-request", vec![second], true);
-        let second_response = handle(registry.clone(), request, uri).await;
+        let second_response = handle(registry.clone(), proxy_for(&registry), request, uri).await;
         assert!(matches!(second_response, RequestOrResponse::Response(_)));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while provider.request_count() < 2 {

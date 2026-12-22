@@ -13,7 +13,7 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use parking_lot::RwLock;
 
 use crate::{
-    api::cursor::proxy::UPSTREAM_URL_HEADER,
+    api::cursor::proxy::{CursorProxy, UPSTREAM_URL_HEADER},
     cursor::{
         services::{
             auto_review::{self, AutoReviewConfig},
@@ -61,6 +61,7 @@ impl ProxyRuntime {
         agent_review: Arc<RwLock<AgentReviewConfig>>,
         auto_review: Arc<RwLock<AutoReviewConfig>>,
         registry: Option<TransportRegistry>,
+        upstream: CursorProxy,
     ) -> Result<(String, u16)> {
         if let Some(url) = self.url() {
             return Ok((url, self.port.unwrap_or_default()));
@@ -79,6 +80,7 @@ impl ProxyRuntime {
                 agent_review,
                 auto_review,
                 registry,
+                upstream,
             })
             .with_graceful_shutdown(async move {
                 let _ = done.await;
@@ -127,6 +129,7 @@ struct CursorRelay {
     agent_review: Arc<RwLock<AgentReviewConfig>>,
     auto_review: Arc<RwLock<AutoReviewConfig>>,
     registry: Option<TransportRegistry>,
+    upstream: CursorProxy,
 }
 
 impl HttpHandler for CursorRelay {
@@ -147,7 +150,13 @@ impl HttpHandler for CursorRelay {
             && original.path() == super::agent_stream::RUN_PATH
         {
             if let Some(registry) = self.registry.clone() {
-                return super::agent_stream::handle(registry, request, original).await;
+                return super::agent_stream::handle(
+                    registry,
+                    self.upstream.clone(),
+                    request,
+                    original,
+                )
+                .await;
             }
         }
         let locally_routed = should_route_locally(

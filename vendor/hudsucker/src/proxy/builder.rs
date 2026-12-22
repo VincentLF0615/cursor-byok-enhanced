@@ -132,11 +132,22 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
     ) -> ProxyBuilder<WantsHandlers<CA, impl Connect + Clone, NoopHandler, NoopHandler, Pending<()>>>
     {
         use hyper_rustls::ConfigBuilderExt;
+        use tokio_rustls::rustls::RootCertStore;
 
-        let rustls_config = match ClientConfig::builder_with_provider(Arc::new(provider))
+        // Prefer the platform's trust store (Windows SChannel, macOS Keychain,
+        // OpenSSL/system anchors on Linux) so corporate TLS interception roots
+        // and OS-managed enterprise CAs work like they do in browsers and
+        // Cursor itself. Fall back to the bundled webpki roots only when the
+        // platform store yields nothing.
+        let mut roots = RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = roots.add(cert);
+        }
+        let config = match ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
         {
-            Ok(config) => config.with_webpki_roots().with_no_client_auth(),
+            Ok(config) => config,
             Err(e) => {
                 return ProxyBuilder(WantsHandlers {
                     al: self.0.al,
@@ -150,6 +161,11 @@ impl<CA> ProxyBuilder<WantsClient<CA>> {
                     graceful_shutdown: pending(),
                 });
             }
+        };
+        let rustls_config = if roots.is_empty() {
+            config.with_webpki_roots().with_no_client_auth()
+        } else {
+            config.with_root_certificates(roots).with_no_client_auth()
         };
 
         let https = hyper_rustls::HttpsConnectorBuilder::new()

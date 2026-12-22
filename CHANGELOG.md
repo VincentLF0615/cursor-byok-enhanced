@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.53 — 2026-12-22
+
+- **修复（issue #52：Windows / 官方模型共存时发消息约 90 秒 Magpie 才收到请求；官方模型在系统代理或企业根证书环境下不可用）**：
+  - **根因一（官方目录上游无超时）**：开启「显示官方模型」共存后，`AvailableModels` / `GetUsableModels` 每次都会先请求 Cursor 官方目录；`catalog_response` 直接 `await` `proxy::forward_buffered`，`reqwest` 客户端也没有连接/总超时。上游不可达或被网络策略黑洞时只能等系统 TCP 重试耗尽（Windows 约 90 秒）才回退缓存/本地目录，期间客户端模型目录与首个回合被阻塞。
+  - **根因二（HTTP/2 官方模型转发通道绕过系统代理与系统根证书）**：HTTP/2 的 `/agent.v1.AgentService/Run` 官方模型请求此前交还 hudsucker，使用 `webpki-roots` 直连且不读系统代理；HTTP/1.1 则走 reqwest（native-tls + `system-proxy`）。Windows 默认 HTTP/2 且使用 Clash 系统代理或企业 TLS 拦截证书时，官方模型请求失败/重连并拖累客户端 agent host。
+  - **目录超时与连接超时**：新增 `CATALOG_UPSTREAM_TIMEOUT = 4s`，超时立即使用缓存官方目录（若存在）或本地目录，并记录 `Cursor catalog upstream timed out`（`timeout_ms`）；`network::client_builder` / `blocking_client_builder` 增加 10 秒 `connect_timeout`（不限制长流总时长）。
+  - **HTTP/2 官方 Run 流式转发**：`agent_stream` 不再把官方模型 Run 交还 hudsucker，改用 `CursorProxy` 的 reqwest 客户端流式转发请求体与响应体（`http2` feature，native-tls，系统代理，10 秒连接超时），保留 bidi Connect 流式语义；增加 `request_id` / `model_id` / `upstream_host` / 耗时日志。
+  - **系统根证书**：vendored hudsucker 的 rustls connector 优先加载操作系统信任库（`rustls-native-certs`），仅在系统库为空时回退 bundled webpki roots，兼容企业 TLS 拦截根证书。
+  - **测试**：`services::model_catalog` 新增目录上游超时回退测试（无缓存回退本地目录、有缓存保留官方+本地合并）；`local_app::agent_stream` 官方模型用例改为本地假上游验证 reqwest 流式转发（方法、路径、请求体、响应体、`x-request-id`）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server --lib`（279 通过）；全量 `cargo test --locked -p cursor-server` 仅既有 Windows CRLF 模板断言 `prefix_stability::every_captured_mode_owns_and_renders_its_runtime_template` 失败（与本次改动无关）。
+  - **真机验证（Windows 10）**：新构建的 Windows 引擎在挂起不应答的假代理下 `AvailableModels` 4.04 秒返回 200 并回退本地目录，日志 `Cursor catalog upstream timed out timeout_ms=4000`；隔离 supervisor 生命周期（连接/断开/设置精确还原/agent-env 清理/开始菜单入口恢复）5 项通过。
+- 版本号升至 0.2.53。
+
 ## 0.2.52 — 2026-12-22
 
 - **修复（issue #11：控制台修改模型显示名导致 Cursor 旧会话丢失原选模型）**：

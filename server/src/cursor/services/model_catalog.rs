@@ -322,6 +322,11 @@ pub struct LocalCatalogOnly;
 /// outages; authentication rejections never read the cache, so a signed-out
 /// user never sees subscription models.
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Official catalogue fetches block the model picker and every run start when
+/// the upstream is unreachable. Wait only briefly and fall back to the cached
+/// or local catalogue instead of letting the OS TCP timeout (~90 s on Windows)
+/// stall the whole client (issue #52).
+const CATALOG_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(4);
 const CATALOG_CACHE_MAGIC: &[u8; 5] = b"MCAT1";
 
 #[derive(Clone)]
@@ -745,10 +750,35 @@ async fn catalog_response(
     cache: &CatalogCache,
     upstream: impl std::future::Future<Output = Result<proxy::BufferedResponse>>,
 ) -> Result<Response<Body>> {
+    catalog_response_with_timeout(local, local_only, cache, upstream, CATALOG_UPSTREAM_TIMEOUT)
+        .await
+}
+
+async fn catalog_response_with_timeout(
+    local: Vec<u8>,
+    local_only: Option<Extension<LocalCatalogOnly>>,
+    cache: &CatalogCache,
+    upstream: impl std::future::Future<Output = Result<proxy::BufferedResponse>>,
+    timeout: Duration,
+) -> Result<Response<Body>> {
     if local_only.is_some() {
         return Ok(local_response(local));
     }
-    match upstream.await {
+    let upstream = match tokio::time::timeout(timeout, upstream).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "Cursor catalog upstream timed out"
+            );
+            return Ok(cached_or_local_response(
+                cache,
+                local,
+                "Cursor catalog upstream timed out",
+            ));
+        }
+    };
+    match upstream {
         Ok(upstream) if upstream.status.is_success() => match unary_payload(&upstream.body) {
             Ok((framed, payload)) => {
                 cache.store(
@@ -1574,6 +1604,52 @@ mod tests {
                 vec!["official", "local"]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_upstream_timeout_falls_back_to_cache_then_local() {
+        let cache = CatalogCache::memory("available");
+        let local = available_local_catalogue();
+        let official = Bytes::from(available_official_catalogue());
+
+        // No cache: a hung upstream must not block the catalogue request.
+        let started = std::time::Instant::now();
+        let response = catalog_response_with_timeout(
+            local.clone(),
+            None,
+            &cache,
+            std::future::pending::<Result<proxy::BufferedResponse>>(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(merged_model_names(response).await, vec!["local"]);
+
+        // Once an official catalogue has been seen, a timeout keeps it merged
+        // with the current local catalogue (issue #40 and #52).
+        catalog_response_with_timeout(
+            local.clone(),
+            None,
+            &cache,
+            async { Ok(buffered(official, StatusCode::OK)) },
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        let response = catalog_response_with_timeout(
+            local,
+            None,
+            &cache,
+            std::future::pending::<Result<proxy::BufferedResponse>>(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            merged_model_names(response).await,
+            vec!["official", "local"]
+        );
     }
 
     #[tokio::test]

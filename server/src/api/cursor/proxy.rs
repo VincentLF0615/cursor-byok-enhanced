@@ -53,8 +53,32 @@ impl CursorProxy {
         }
     }
 
-    async fn client(&self) -> Result<reqwest::Client> {
+    pub(crate) async fn client(&self) -> Result<reqwest::Client> {
         self.clients.cursor_client().await
+    }
+
+    /// Resolves the absolute URL for a request that originally targeted a
+    /// Cursor host. Production keeps the original host after validating it is
+    /// an allowed Cursor HTTPS host; tests point `upstream` at a local server
+    /// and keep only the original path and query.
+    pub(crate) fn resolve_upstream_url(&self, original: &axum::http::Uri) -> Result<reqwest::Url> {
+        if self.upstream == CURSOR_UPSTREAM {
+            let url = reqwest::Url::parse(&original.to_string()).map_err(|error| {
+                crate::Error::Protocol(format!("invalid upstream URL: {error}"))
+            })?;
+            let host = url.host_str().unwrap_or_default();
+            if url.scheme() != "https" || !crate::local_app::proxy_host_allowed(host) {
+                return Err(crate::Error::Protocol(
+                    "upstream URL must target a Cursor HTTPS host".into(),
+                ));
+            }
+            return Ok(url);
+        }
+        let mut target = reqwest::Url::parse(&self.upstream)
+            .map_err(|error| crate::Error::Protocol(format!("invalid upstream base: {error}")))?;
+        target.set_path(original.path());
+        target.set_query(original.query());
+        Ok(target)
     }
 
     /// Points forwarding at an explicit base URL. Used by integration tests to
@@ -215,7 +239,7 @@ fn upstream_url(headers: &axum::http::HeaderMap, fallback: &str, path: &str) -> 
     Ok(url.into())
 }
 
-fn remove_hop_by_hop_headers(headers: &mut axum::http::HeaderMap) {
+pub(crate) fn remove_hop_by_hop_headers(headers: &mut axum::http::HeaderMap) {
     let connection_headers = headers
         .get(header::CONNECTION)
         .and_then(|value| value.to_str().ok())

@@ -36,7 +36,7 @@ parking_lot = "0.12"
 pem = "3"
 prost = "0.13"
 prost-types = "0.13"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "brotli", "deflate", "gzip", "json", "native-tls", "socks", "stream", "system-proxy", "zstd"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "brotli", "deflate", "gzip", "http2", "json", "native-tls", "socks", "stream", "system-proxy", "zstd"] }
 regex = "1"
 # rcgen's default crypto backend is ring, which rustls already links; the
 # explicit aws_lc_rs feature pulled a second crypto stack (aws-lc-sys) into the

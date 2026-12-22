@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
+    api::cursor::proxy::CursorProxy,
     cursor::services::bugbot::AgentReviewConfig,
     cursor::transport::TransportRegistry,
+    network::NetworkClients,
     store::{Store, TabMode, TabSettings},
     Error, Result,
 };
@@ -174,6 +176,7 @@ impl CursorHarness {
         // keeps pointing at a live listener across bridge restarts.
         let requested_port = self.inner.store.port_settings().await?.proxy_port;
         let registry = self.inner.local_registry.read().clone();
+        let upstream = CursorProxy::cursor(NetworkClients::new(self.inner.store.clone()));
         let (url, actual_port) = proxy
             .start(
                 backend,
@@ -183,6 +186,7 @@ impl CursorHarness {
                 self.inner.agent_review.clone(),
                 self.inner.auto_review.clone(),
                 registry,
+                upstream,
             )
             .await?;
         if let Err(error) = self.inner.store.set_proxy_port(actual_port).await {
@@ -300,6 +304,7 @@ impl CursorHarness {
         let requested_port = self.inner.store.port_settings().await?.proxy_port;
         *self.inner.tab_mode.write() = self.inner.store.tab_settings().await?.mode;
         let registry = self.inner.local_registry.read().clone();
+        let upstream = CursorProxy::cursor(NetworkClients::new(self.inner.store.clone()));
         let (url, actual_port) = proxy
             .start(
                 backend_addr,
@@ -309,6 +314,7 @@ impl CursorHarness {
                 self.inner.agent_review.clone(),
                 self.inner.auto_review.clone(),
                 registry,
+                upstream,
             )
             .await?;
         if let Err(error) = self.inner.store.set_proxy_port(actual_port).await {
