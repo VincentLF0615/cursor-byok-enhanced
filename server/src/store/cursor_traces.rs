@@ -71,10 +71,11 @@ impl Store {
         metadata: &serde_json::Value,
     ) -> Result<()> {
         let metadata_json = serde_json::to_string(metadata)?;
-        let blob_id = BlobId::digest(data);
+        // Keep the artifact row for ordering. The payload blob stays empty.
+        let blob_id = BlobId::digest(b"");
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        Self::put_blob_tx(&mut tx, &blob_id, data, &[]).await?;
+        Self::put_blob_tx(&mut tx, &blob_id, b"", &[]).await?;
         Self::link_cursor_trace_artifact_tx(
             &mut tx,
             request_id,
@@ -104,11 +105,13 @@ impl Store {
         data: &[u8],
         metadata: &serde_json::Value,
     ) -> Result<()> {
+        let _ = data;
         let metadata_json = serde_json::to_string(metadata)?;
-        let blob_id = BlobId::digest(data);
+        // Keep the artifact row for ordering. The payload blob stays empty.
+        let blob_id = BlobId::digest(b"");
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        Self::put_blob_tx(&mut tx, &blob_id, data, &[]).await?;
+        Self::put_blob_tx(&mut tx, &blob_id, b"", &[]).await?;
         Self::link_cursor_trace_artifact_tx(
             &mut tx,
             request_id,
@@ -223,8 +226,8 @@ impl Store {
         for chunk in chunks {
             let metadata_json =
                 serde_json::to_string(&serde_json::json!({"byte_count": chunk.data.len()}))?;
-            let blob_id = BlobId::digest(&chunk.data);
-            Self::put_blob_tx(&mut tx, &blob_id, &chunk.data, &[]).await?;
+            let blob_id = BlobId::digest(b"");
+            Self::put_blob_tx(&mut tx, &blob_id, b"", &[]).await?;
             Self::link_cursor_trace_artifact_tx(
                 &mut tx,
                 request_id,

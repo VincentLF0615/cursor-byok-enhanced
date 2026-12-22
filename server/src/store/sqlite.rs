@@ -100,12 +100,19 @@ impl Store {
         let database_path = options.get_filename().to_owned();
         let pool = pool.connect_with(options).await?;
         migrations::run(&pool, &database_path, in_memory).await?;
-        Ok(Self {
+        let store = Self {
             pool,
             writes: WriteCoordinator::default(),
             lite: in_memory,
             lite_anchor,
-        })
+        };
+        if !in_memory {
+            // Older engines stored request bodies, response chunks and Cursor
+            // trace payloads. Drop those leftovers. llm_calls metadata and the
+            // session tables stay.
+            store.clear_statistics_storage().await?;
+        }
+        Ok(store)
     }
 
     pub fn pool(&self) -> &SqlitePool {

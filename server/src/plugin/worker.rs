@@ -809,13 +809,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detailed_plugin_network_recording_persists_request_and_raw_response() {
+    async fn detailed_plugin_network_recording_keeps_metrics_without_payloads() {
         let (_directory, store, recorder) = recorder(true, "detailed-plugin").await;
         let host = host_with_recorder(store.clone(), recorder.clone()).await;
         let params = network_params();
         let (_, _, first_recorder) = host.request("invocation", &params).await.unwrap();
         let (_, _, second_recorder) = host.request("invocation", &params).await.unwrap();
-        let (_, body) = recorded_network_request(&params).unwrap();
+        let _ = recorded_network_request(&params).unwrap();
 
         assert!(first_recorder.is_some());
         assert!(second_recorder.is_none());
@@ -827,29 +827,17 @@ mod tests {
         recorder.response_chunk(b"data: [DONE]\n\n").await.unwrap();
         recorder.completed(FinishReason::Stop).await.unwrap();
 
-        let request = store
+        assert!(store
             .llm_call_request("detailed-plugin")
             .await
             .unwrap()
-            .unwrap();
-        assert_eq!(
-            request.headers,
-            serde_json::json!({
-                "content-type": "application/json",
-                "x-client-request-id": "request-1"
-            })
-        );
-        assert_eq!(request.body, body);
-        let chunks = store.llm_call_chunks("detailed-plugin").await.unwrap();
+            .is_none());
+        assert!(store
+            .llm_call_chunks("detailed-plugin")
+            .await
+            .unwrap()
+            .is_empty());
         let expected_response = "data: {\"type\":\"response.created\"}\n\ndata: [DONE]\n\n";
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(
-            chunks
-                .iter()
-                .map(|chunk| chunk.data.as_str())
-                .collect::<String>(),
-            expected_response
-        );
         let summary = store.llm_call("detailed-plugin").await.unwrap().unwrap();
         assert_eq!(summary.http_status, Some(200));
         assert_eq!(summary.stream_event_count, 2);

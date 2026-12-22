@@ -233,11 +233,8 @@ impl CallRecorder {
         };
         attempt.chunks.bytes += data.len();
         let elapsed = elapsed_ms(attempt.started);
-        attempt.chunks.chunks.push(if self.inner.detailed {
-            BufferedLlmChunk::new(seq, elapsed, data)
-        } else {
-            BufferedLlmChunk::metrics(seq, elapsed, data.len())
-        });
+        let _ = (seq, elapsed);
+        attempt.chunks.chunks.push(BufferedLlmChunk::metrics(data.len()));
         let expired = attempt
             .chunks
             .first_chunk_at

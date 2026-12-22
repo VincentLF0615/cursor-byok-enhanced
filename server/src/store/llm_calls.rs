@@ -16,29 +16,12 @@ pub(crate) struct ContextUsageAnchor {
 
 #[derive(Clone, Debug)]
 pub(crate) struct BufferedLlmChunk {
-    pub(crate) seq: i64,
-    pub(crate) elapsed_ms: i64,
-    pub(crate) data: Option<Vec<u8>>,
     pub(crate) byte_count: usize,
 }
 
 impl BufferedLlmChunk {
-    pub(crate) fn new(seq: i64, elapsed_ms: i64, data: &[u8]) -> Self {
-        Self {
-            seq,
-            elapsed_ms,
-            data: Some(data.to_vec()),
-            byte_count: data.len(),
-        }
-    }
-
-    pub(crate) fn metrics(seq: i64, elapsed_ms: i64, byte_count: usize) -> Self {
-        Self {
-            seq,
-            elapsed_ms,
-            data: None,
-            byte_count,
-        }
+    pub(crate) fn metrics(byte_count: usize) -> Self {
+        Self { byte_count }
     }
 }
 
@@ -119,34 +102,15 @@ impl Store {
         body_json: &[u8],
         detailed: bool,
     ) -> Result<()> {
-        let headers_json = detailed
-            .then(|| serde_json::to_string(headers))
-            .transpose()?;
-        let body_text = detailed
-            .then(|| {
-                std::str::from_utf8(body_json).map_err(|error| {
-                    crate::Error::Protocol(format!("request body is not UTF-8 JSON: {error}"))
-                })
-            })
-            .transpose()?;
+        // The forward needs the body in memory. Do not keep it, or the
+        // headers, on disk — detailed logging used to store both.
+        let _ = (headers, detailed);
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(body_text) = body_text {
-            sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
-                .bind(call_id)
-                .bind(headers_json)
-                .bind(body_text)
-                .bind(body_json.len() as i64)
-                .bind(call_id)
-                .execute(&mut *transaction)
-                .await?;
-        }
         sqlx::query("UPDATE llm_calls SET request_bytes = ? WHERE call_id = ?")
             .bind(body_json.len() as i64)
             .bind(call_id)
-            .execute(&mut *transaction)
+            .execute(&self.pool)
             .await?;
-        transaction.commit().await?;
         Ok(())
     }
 
@@ -175,11 +139,8 @@ impl Store {
         data: &[u8],
         detailed: bool,
     ) -> Result<()> {
-        let chunk = if detailed {
-            BufferedLlmChunk::new(seq, elapsed_ms, data)
-        } else {
-            BufferedLlmChunk::metrics(seq, elapsed_ms, data.len())
-        };
+        let _ = (seq, elapsed_ms, detailed);
+        let chunk = BufferedLlmChunk::metrics(data.len());
         self.record_llm_chunks(call_id, &[chunk], detailed).await
     }
 
@@ -197,32 +158,16 @@ impl Store {
             .map(|chunk| chunk.byte_count as i64)
             .sum::<i64>();
         let event_count = chunks.len() as i64;
+        // Response text is not stored. Byte counts and timing stay on llm_calls.
+        let _ = detailed;
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if detailed {
-            for chunk in chunks {
-                let data = chunk.data.as_deref().ok_or_else(|| {
-                    crate::Error::Store("detailed LLM chunk is missing payload data".into())
-                })?;
-                sqlx::query("INSERT INTO llm_call_response_chunks(call_id, seq, received_offset_ms, data, byte_count) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
-                    .bind(call_id)
-                    .bind(chunk.seq)
-                    .bind(chunk.elapsed_ms)
-                    .bind(data)
-                    .bind(chunk.byte_count as i64)
-                    .bind(call_id)
-                    .execute(&mut *transaction)
-                    .await?;
-            }
-        }
         sqlx::query("UPDATE llm_calls SET first_event_at_ms = COALESCE(first_event_at_ms, ?), response_bytes = response_bytes + ?, stream_event_count = stream_event_count + ? WHERE call_id = ?")
             .bind(now_ms())
             .bind(byte_count)
             .bind(event_count)
             .bind(call_id)
-            .execute(&mut *transaction)
+            .execute(&self.pool)
             .await?;
-        transaction.commit().await?;
         Ok(())
     }
 
