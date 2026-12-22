@@ -6,6 +6,7 @@
 
 | 角色 | 位置 | 权限 | 职责 |
 |---|---|---|---|
+| `0.2.54` | `0.3.11` | issue #54：默认模型显示名保留 Magpie 完整标签「模型名 · 供应商」，仅剥离末尾等于模型 ID 的段；控制台别名（`alias: true`）原样显示，不自动追加供应商 |
 | `0.2.53` | `0.3.9` | issue #52：官方目录上游请求 4 秒超时并回退缓存/本地目录；出站 reqwest 客户端 10 秒连接超时；HTTP/2 官方模型 Run 改经 native-tls + 系统代理的 reqwest 流式转发；hudsucker 优先使用系统根证书 |
 | `0.2.52` | `0.3.7` | issue #11：`model_hash` 移除 `display_name`（仅保留 request_url/model_id/api_key/endpoint），显示名改为纯展示字段；`model_aliases` 迁移表记录旧公式哈希并在 `replace_bridge_models` 延续历史别名，`Store::model()` 别名解析、`AvailableModels.id_aliases` 暴露别名、`update_model` 同路由保留旧标识 |
 | 归档基准 | `$HOME/Code/tools/cursor-byok` | **只读** | 上游 `leookun/cursor-byok` 归档后的最终版本（HEAD `31e9f5c`，含 `v1.0.1` 及其后的外部 API 功能）；仅用于差异比较，不是运行时依赖 |
@@ -16,7 +17,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.53`，发布标签 `engine-0.2.53`
+- 当前引擎版本：`0.2.54`，发布标签 `engine-0.2.54`
 
 ## 二、独立使用与发布
 
@@ -60,9 +61,9 @@ cargo test -p cursor-server
 3. 提交后打注解标签并推送：
 
 ```sh
-git tag -a engine-0.2.53 -m "cursor-byok-enhanced engine 0.2.53"
+git tag -a engine-0.2.54 -m "cursor-byok-enhanced engine 0.2.54"
 git push origin main
-git push origin engine-0.2.53
+git push origin engine-0.2.54
 ```
 
 ### 3. 升级下游插件
@@ -82,7 +83,7 @@ git push origin engine-0.2.53
 插件的构建命令示例（与脚本一致）：
 
 ```sh
-git clone --branch engine-0.2.53 --depth 1 \
+git clone --branch engine-0.2.54 --depth 1 \
   https://github.com/kingchen95272025/cursor-byok-enhanced.git "$build/source"
 test "$(git -C "$build/source" rev-parse HEAD)" = "<pinned-commit>"
 cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \

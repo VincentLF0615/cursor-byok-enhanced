@@ -50,16 +50,41 @@ struct BridgeModel {
     // the user explicitly picks a format.
     #[serde(default)]
     endpoint: String,
+    // Set by the supervisor when `name` is a console display name (alias)
+    // authored by the user. Aliases are shown verbatim; default labels keep
+    // Magpie's "model · provider" text so same-named models from different
+    // providers stay distinguishable.
+    #[serde(default)]
+    alias: bool,
 }
 
-/// Cursor 的模型选择器只显示第一段名称（如 "Opus"），
-/// 避免 "Opus · routing group · group/opus" 这类三段长名。
+/// Default Cursor label for a Magpie model: keep the whole "model · provider"
+/// label (issue #54: same-named models from different providers must stay
+/// distinguishable), dropping only a trailing " · <id>" segment left over from
+/// older catalogues such as "Opus · routing group · group/opus". Empty names
+/// fall back to the id so the label is never blank.
 fn short_name(name: &str, id: &str) -> String {
-    name.split(" · ")
-        .next()
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return id.to_string();
+    }
+    let suffix = format!(" · {id}");
+    trimmed
+        .strip_suffix(&suffix)
+        .map(str::trim)
         .filter(|segment| !segment.is_empty())
-        .unwrap_or(id)
+        .unwrap_or(trimmed)
         .to_string()
+}
+
+/// Console display names are user-authored aliases: whatever the user set is
+/// shown as-is (no provider suffix added, no segment stripped).
+fn model_display_name(model: &BridgeModel) -> String {
+    if model.alias && !model.name.trim().is_empty() {
+        model.name.clone()
+    } else {
+        short_name(&model.name, &model.id)
+    }
 }
 
 struct BridgeCatalogue {
@@ -107,11 +132,11 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 other => return Err(format!("unsupported model endpoint: {other}").into()),
             };
             let mut value = json!({
-                "sort_order": i, "display_name": short_name(&m.name, &m.id),
+                "sort_order": i, "display_name": model_display_name(&m),
                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
                 "context_window_tokens":m.context.filter(|v| *v > 0),
-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.53"}
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.54"}
             });
             if let Some(endpoint) = openai_endpoint {
                 value["openai_endpoint"] = json!(endpoint);
@@ -182,11 +207,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.53");
+        println!("0.2.54");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.53\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.54\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -386,6 +411,51 @@ mod tests {
             cursor_server::model::model_hash(&beta.inputs[0]).unwrap()
         );
         assert_eq!(alpha.default_model_hash, beta.default_model_hash);
+    }
+
+    #[test]
+    fn default_display_name_keeps_provider_and_drops_trailing_id() {
+        assert_eq!(
+            short_name("DeepSeek V4 Pro · 供应商B", "imported/deepseek-v4-pro"),
+            "DeepSeek V4 Pro · 供应商B"
+        );
+        assert_eq!(
+            short_name("Opus · routing group · group/opus", "group/opus"),
+            "Opus · routing group"
+        );
+        assert_eq!(short_name("Fable", "group/fable"), "Fable");
+        assert_eq!(short_name("  Spaced · 供应商  ", "p/a"), "Spaced · 供应商");
+        assert_eq!(short_name("", "p/a"), "p/a");
+        assert_eq!(short_name("p/a", "p/a"), "p/a");
+    }
+
+    #[test]
+    fn same_named_models_from_different_providers_keep_distinct_labels() {
+        let mut c = config();
+        c["model"] = json!("deepseek/deepseek-v4-pro");
+        c["models"] = json!([
+            {"id": "deepseek/deepseek-v4-pro", "name": "DeepSeek V4 Pro · 供应商A"},
+            {"id": "imported/deepseek-v4-pro", "name": "DeepSeek V4 Pro · 供应商B"}
+        ]);
+        let parsed = catalogue(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(parsed.inputs[0].display_name, "DeepSeek V4 Pro · 供应商A");
+        assert_eq!(parsed.inputs[1].display_name, "DeepSeek V4 Pro · 供应商B");
+    }
+
+    #[test]
+    fn alias_display_name_is_shown_verbatim() {
+        let mut c = config();
+        c["model"] = json!("p/a");
+        c["models"] = json!([
+            {"id": "p/a", "name": "我的模型 · 备注 · p/a", "alias": true},
+            {"id": "p/b", "name": "Plain", "alias": true},
+            {"id": "p/c", "name": "  ", "alias": true}
+        ]);
+        let parsed = catalogue(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(parsed.inputs[0].display_name, "我的模型 · 备注 · p/a");
+        assert_eq!(parsed.inputs[1].display_name, "Plain");
+        // An empty alias falls back to the id instead of rendering a blank label.
+        assert_eq!(parsed.inputs[2].display_name, "p/c");
     }
 
     #[test]

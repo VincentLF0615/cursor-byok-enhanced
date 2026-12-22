@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.54 — 2026-12-22
+
+- **修复（issue #54：多个供应商共用同名模型时，Grok Build（Cursor）模型列表无法区分供应商）**：
+  - **根因**：Magpie `/v1/models` 的 `magpie_label` 为「模型名 · 供应商」（如 `DeepSeek V4 Pro · 供应商A` 与 `DeepSeek V4 Pro · 供应商B`），`connection.json` 的模型 `name` 保存该标签；`bin/cursor-magpie-bridge.rs` 的 `short_name()` 按 ` · ` 切段只取第一段，把供应商后缀丢弃（原始动机是规避上游 `"${name} · ${id}"` 拼出的三段长名）。
+  - **显示名规则**：默认 `display_name` 保留完整的「模型名 · 供应商」标签，仅剥离末尾与模型 ID 相同的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`。
+  - **控制台别名原样显示**：`BridgeModel` 新增 `alias`（serde default false）；`alias: true` 时 `display_name` 原样使用 `name`（不追加供应商、不剥离任何段），别名留空回退 `id`。
+  - **测试**：`bin/cursor-magpie-bridge` 新增两段标签保留、三段剥 ID、同名不同供应商标签区分与别名原样用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server --bin cursor-magpie-bridge` 通过（13 项）。
+  - **真机验证**：本机 macOS Apple Silicon 升级后 `model_configs.display_name` 保留 `模型名 · 供应商`（别名模型原样显示），模型哈希与升级前一致；Grok Build（Cursor）Settings → Models 显示带供应商的完整名称。
+- 版本号升至 0.2.54。
+
 ## 0.2.53 — 2026-12-22
 
 - **修复（issue #52：Windows / 官方模型共存时发消息约 90 秒 Magpie 才收到请求；官方模型在系统代理或企业根证书环境下不可用）**：

@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.53**，对应插件 `0.3.9`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.54**，对应插件 `0.3.11`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -197,7 +197,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.53
+  --version          → 输出 0.2.54
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -217,7 +217,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.53`。
+- `display_name`：默认保留 Magpie 完整标签「模型名 · 供应商」（同名模型可凭供应商区分），仅剥离末尾等于模型 ID 的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`alias: true`（控制台自定义显示名）原样显示、不追加供应商；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.54`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -569,3 +569,10 @@ is_background =
 - **机制**：`AvailableModels`/`GetUsableModels` 先向上游请求官方目录，`forward_buffered` 与 reqwest 客户端均无超时，上游黑洞时等待系统 TCP 重试（约 90 秒）才回退缓存；HTTP/2 `/agent.v1.AgentService/Run` 官方模型请求交还 hudsucker（webpki roots、忽略系统代理），与 HTTP/1.1 的 reqwest（native-tls + system-proxy）行为不一致。
 - **修复**：`CATALOG_UPSTREAM_TIMEOUT` 4 秒包裹官方目录请求并立即回退缓存/本地目录（记录 `Cursor catalog upstream timed out`）；所有出站 reqwest 客户端增加 10 秒 `connect_timeout`；`agent_stream` 通过 `CursorProxy` 的 reqwest 客户端流式转发官方 Run（启用 `http2`、native-tls、系统代理），不再交还 hudsucker；vendored hudsucker 的 rustls connector 优先使用系统信任库（`rustls-native-certs`），空库时才回退 webpki roots。
 - **验证**：`model_catalog` 超时回退测试与 `agent_stream` 本地假上游流式转发测试通过；Windows 真机在挂起代理下 `AvailableModels` 4.04 秒返回 200 并回退本地目录。
+
+### 4.16 模型显示名保留供应商与别名原样显示（issue #54，0.2.54）
+
+- **现象**：多个供应商共用同名模型（如 `DeepSeek V4 Pro · 供应商A` 与 `DeepSeek V4 Pro · 供应商B`）时，Grok Build（Cursor）模型列表 / Settings → Models 只显示截断后的同名标签 `DeepSeek V4 Pro`，无法区分链路实际走到哪个供应商。
+- **根因**：`bin/cursor-magpie-bridge.rs` 的 `short_name()` 按 ` · ` 切段只取第一段，把 Magpie 模型名（`magpie_label`，形如 `模型名 · 供应商`）的供应商后缀丢弃。截断原为规避上游 `"${name} · ${id}"` 拼出的三段长名。
+- **修复**：默认显示名保留完整 `模型名 · 供应商` 标签，仅剥离末尾与模型 ID 相同的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`BridgeModel` 新增 `alias` 字段，控制台自定义显示名（别名）以 `alias: true` 下发并原样显示，不追加供应商、不剥离任何段。
+- **验证**：`bin/cursor-magpie-bridge` 新增两段标签保留、三段剥 ID、别名原样、同名不同供应商标签区分用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server --bin cursor-magpie-bridge` 通过。
